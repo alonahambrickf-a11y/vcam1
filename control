@@ -1,10 +1,10 @@
 
-Package: com.yourname.vcam
+Package: com.alonahambrickf.vcam
 Name: VCam
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm64
-Description: VCam Virtual Camera Tweak
+Description: VCam Safe Test Build
 Maintainer: VCam
 Author: VCam
 Section: Tweaks
-Depends: firmware (>= 15.0), ellekit (>= 1.0)
+Depends: firmware (>= 15.0)
