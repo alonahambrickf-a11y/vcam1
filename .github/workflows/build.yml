@@ -15,30 +15,24 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang make perl python3 git curl xz-utils dpkg-dev fakeroot rsync unzip libio-compress-lzma-perl
+          sudo apt-get install -y bash curl sudo build-essential fakeroot rsync perl zip git libxml2 xz-utils dpkg-dev
 
-      - name: Install Theos
+      - name: Install Theos and iOS toolchain
         run: |
-          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
-          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          export THEOS="$HOME/theos"
+          export CI=true
+          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
 
-      - name: Install Linux toolchain
+      - name: Verify toolchain
         run: |
-          mkdir -p "$HOME/theos/toolchain"
-          curl -fL "https://developer.angelxwind.net/Linux/ios-toolchain_clang%2Bllvm%2Bld64_latest_linux_x86_64.zip" -o /tmp/toolchain.zip
-          unzip -q /tmp/toolchain.zip -d "$HOME/theos/toolchain"
-          find "$HOME/theos/toolchain" -name ldid -type f -exec chmod +x {} \;
+          export THEOS="$HOME/theos"
+          "$THEOS/toolchain/linux/iphone/bin/clang" --version
+          ls "$THEOS/sdks"
 
-      - name: Download iOS SDK
-        run: |
-          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/sdks"
-          mkdir -p "$HOME/theos/sdks"
-          cp -R "$HOME/sdks/iPhoneOS16.5.sdk" "$HOME/theos/sdks/"
-
-      - name: Build Rootless package
+      - name: Build Rootless DEB
         run: |
           export THEOS="$HOME/theos"
           export THEOS_PACKAGE_SCHEME=rootless
@@ -49,6 +43,7 @@ jobs:
         run: |
           mkdir -p output
           find packages -type f -name "*.deb" -exec cp {} output/ \;
+          test -n "$(ls output/*.deb)"
           ls -lh output
 
       - name: Upload DEB
@@ -56,4 +51,3 @@ jobs:
         with:
           name: VCam-Rootless-DEB
           path: output/*.deb
-
