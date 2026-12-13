@@ -1,10 +1,14 @@
+
 #!/bin/bash
 
-# 设置权限
-chmod 755 /Library/MobileSubstrate/DynamicLibraries/VCam.dylib
-chmod 644 /Library/MobileSubstrate/DynamicLibraries/VCam.plist
+DYLIDIR="/var/jb/Library/MobileSubstrate/DynamicLibraries"
 
-# 重启 SpringBoard 加载插件
-killall -9 SpringBoard
+if [ -f "$DYLIDIR/VCam.dylib" ]; then
+    chmod 755 "$DYLIDIR/VCam.dylib"
+fi
+
+if [ -f "$DYLIDIR/VCam.plist" ]; then
+    chmod 644 "$DYLIDIR/VCam.plist"
+fi
 
 exit 0
