@@ -1,14 +1,4 @@
 
 #!/bin/bash
-
-DYLIDIR="/var/jb/Library/MobileSubstrate/DynamicLibraries"
-
-if [ -f "$DYLIDIR/VCam.dylib" ]; then
-    chmod 755 "$DYLIDIR/VCam.dylib"
-fi
-
-if [ -f "$DYLIDIR/VCam.plist" ]; then
-    chmod 644 "$DYLIDIR/VCam.plist"
-fi
-
+set -e
 exit 0
