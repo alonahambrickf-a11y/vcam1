@@ -18,9 +18,9 @@ jobs:
       - name: Install prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y bash curl sudo build-essential fakeroot rsync perl zip git libxml2 xz-utils dpkg-dev
+          sudo apt-get install -y bash curl build-essential fakeroot rsync perl zip git libxml2 xz-utils dpkg-dev
 
-      - name: Install Theos and iOS toolchain
+      - name: Install Theos
         run: |
           export THEOS="$HOME/theos"
           export CI=true
@@ -29,8 +29,13 @@ jobs:
       - name: Verify toolchain
         run: |
           export THEOS="$HOME/theos"
-          "$THEOS/toolchain/linux/iphone/bin/clang" --version
-          ls "$THEOS/sdks"
+          ls -la "$THEOS"
+          ls -la "$THEOS/sdks"
+
+      - name: Fix package script permissions
+        run: |
+          chmod 755 layout/DEBIAN/postinst
+          chmod 755 layout/DEBIAN/postrm
 
       - name: Build Rootless DEB
         run: |
@@ -39,15 +44,17 @@ jobs:
           make clean
           make package FINALPACKAGE=1
 
-      - name: Collect DEB
+      - name: Check DEB package
         run: |
           mkdir -p output
           find packages -type f -name "*.deb" -exec cp {} output/ \;
           test -n "$(ls output/*.deb)"
-          ls -lh output
+          dpkg-deb -I output/*.deb
+          dpkg-deb -c output/*.deb
 
       - name: Upload DEB
         uses: actions/upload-artifact@v4
         with:
           name: VCam-Rootless-DEB
           path: output/*.deb
+
