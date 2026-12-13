@@ -1,0 +1,51 @@
+
+name: Build VCam Rootless DEB
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew install ldid xz dpkg
+
+      - name: Install Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Download iOS SDK
+        run: |
+          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/sdks"
+          mkdir -p "$HOME/theos/sdks"
+          cp -R "$HOME/sdks/iPhoneOS16.5.sdk" "$HOME/theos/sdks/"
+
+      - name: Build Rootless package
+        run: |
+          export THEOS="$HOME/theos"
+          export THEOS_PACKAGE_SCHEME=rootless
+          make clean
+          make package FINALPACKAGE=1
+
+      - name: Find DEB package
+        run: |
+          mkdir -p output
+          find packages -name "*.deb" -exec cp {} output/ \;
+          ls -lh output
+
+      - name: Upload DEB
+        uses: actions/upload-artifact@v4
+        with:
+          name: VCam-Rootless-DEB
+          path: output/*.deb
+
