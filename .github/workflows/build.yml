@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout source
@@ -17,7 +17,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install ldid xz dpkg
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang make perl python3 git curl xz-utils dpkg-dev ldid
 
       - name: Install Theos
         run: |
@@ -34,13 +35,12 @@ jobs:
         run: |
           export THEOS="$HOME/theos"
           export THEOS_PACKAGE_SCHEME=rootless
-          make clean
           make package FINALPACKAGE=1
 
-      - name: Find DEB package
+      - name: Collect DEB
         run: |
           mkdir -p output
-          find packages -name "*.deb" -exec cp {} output/ \;
+          find packages -type f -name "*.deb" -exec cp {} output/ \;
           ls -lh output
 
       - name: Upload DEB
@@ -48,4 +48,3 @@ jobs:
         with:
           name: VCam-Rootless-DEB
           path: output/*.deb
-
