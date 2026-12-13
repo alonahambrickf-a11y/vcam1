@@ -1,7 +1,4 @@
 
 #!/bin/bash
-
-# 清理 VCam 临时视频文件
-rm -f /tmp/vcam_input.mp4
-
+set -e
 exit 0
