@@ -20,18 +20,18 @@ typedef NS_ENUM(NSInteger, VCamMode) {
 @property (nonatomic, assign) BOOL loopPlayback;
 @property (nonatomic, assign) BOOL isRunning;
 
-+ (instancetype)sharedManager;
++ (nonnull instancetype)sharedManager;
 
-- (void)loadMediaFromURL:(NSURL *)url;
+- (void)loadMediaFromURL:(nonnull NSURL *)url;
 - (void)resetReaders;
 
-- (CMSampleBufferRef _Nullable)nextVideoFrame
+- (nullable CMSampleBufferRef)nextVideoFrame
     CF_RETURNS_RETAINED;
 
-- (CMSampleBufferRef _Nullable)nextAudioFrame
+- (nullable CMSampleBufferRef)nextAudioFrame
     CF_RETURNS_RETAINED;
 
-- (CMSampleBufferRef _Nullable)generateBlackFrameWithSize:(CGSize)size
+- (nullable CMSampleBufferRef)generateBlackFrameWithSize:(CGSize)size
                                          presentationTime:(CMTime)pts
     CF_RETURNS_RETAINED;
 
