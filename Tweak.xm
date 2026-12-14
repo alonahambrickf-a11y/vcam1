@@ -228,6 +228,8 @@ static void VCamLogStack(NSString *event) {
     if (self.button && self.button.superview == targetWindow) {
         self.button.hidden = NO;
         self.button.alpha = 1.0;
+        self.button.layer.zPosition = 10000.0;
+        [targetWindow bringSubviewToFront:self.button];
         self.installedWindow = targetWindow;
         return;
     }
@@ -253,6 +255,7 @@ static void VCamLogStack(NSString *event) {
 
     button.layer.cornerRadius = 12.0;
     button.clipsToBounds = YES;
+    button.layer.zPosition = 10000.0;
 
     [button setTitle:@"VCam" forState:UIControlStateNormal];
     [button setTitleColor:UIColor.whiteColor
@@ -265,6 +268,7 @@ static void VCamLogStack(NSString *event) {
      forControlEvents:UIControlEventTouchUpInside];
 
     [targetWindow addSubview:button];
+    [targetWindow bringSubviewToFront:button];
 
     self.button = button;
     self.installedWindow = targetWindow;
@@ -310,6 +314,11 @@ static void VCamLogStack(NSString *event) {
 
             NSLog(@"[VCam-DIAG] Watchdog detected missing button");
             [strongSelf installButton];
+        } else {
+            // TikTok may add new views above the button after launch.
+            // Reassert the button's front position within the active key window.
+            strongSelf.button.layer.zPosition = 10000.0;
+            [target bringSubviewToFront:strongSelf.button];
         }
     }];
 
