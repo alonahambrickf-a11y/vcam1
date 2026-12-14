@@ -14,6 +14,8 @@
 
 @implementation MediaManager
 
+#pragma mark - Singleton
+
 + (instancetype)sharedManager {
     static MediaManager *instance;
     static dispatch_once_t onceToken;
@@ -24,6 +26,8 @@
 
     return instance;
 }
+
+#pragma mark - Initialization
 
 - (instancetype)init {
     self = [super init];
@@ -50,6 +54,7 @@
     if (self.videoReader &&
         (self.videoReader.status == AVAssetReaderStatusReading ||
          self.videoReader.status == AVAssetReaderStatusUnknown)) {
+
         [self.videoReader cancelReading];
     }
 
@@ -135,7 +140,8 @@
         if (!self.videoReader ||
             self.videoReader.status != AVAssetReaderStatusReading) {
 
-            NSLog(@"[VCam] AVAssetReader failed to start");
+            NSLog(@"[VCam] AVAssetReader failed: %@",
+                  self.videoReader.error);
 
             self.mode = VCamModeBlack;
             self.isRunning = NO;
@@ -153,7 +159,8 @@
 
         NSLog(@"[VCam] Video loaded successfully");
         NSLog(@"[VCam] Video size: %.0f x %.0f",
-              size.width, size.height);
+              size.width,
+              size.height);
 
         if (completion) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -223,9 +230,11 @@
 #pragma mark - Video Frames
 
 - (CMSampleBufferRef)nextVideoFrame {
+
     if (!self.isRunning ||
         self.mode != VCamModeVideo ||
         !self.videoOutput) {
+
         return NULL;
     }
 
@@ -240,6 +249,7 @@
 
         if (self.videoReader &&
             self.videoReader.status == AVAssetReaderStatusReading) {
+
             sample = [self.videoOutput copyNextSampleBuffer];
         }
     }
@@ -266,6 +276,7 @@
         size.height <= 0 ||
         !isfinite(size.width) ||
         !isfinite(size.height)) {
+
         return NULL;
     }
 
@@ -370,17 +381,23 @@
 #pragma mark - Lifecycle
 
 - (void)start {
+
     if (self.mode == VCamModeVideo &&
         self.videoReader.status == AVAssetReaderStatusReading) {
+
         self.isRunning = YES;
+
         NSLog(@"[VCam] Playback started");
+
     } else {
+
         NSLog(@"[VCam] Cannot start: video is not ready");
     }
 }
 
 - (void)stop {
     self.isRunning = NO;
+
     NSLog(@"[VCam] Playback stopped");
 }
 
