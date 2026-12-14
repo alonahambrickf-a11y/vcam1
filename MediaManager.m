@@ -14,8 +14,6 @@
 
 @implementation MediaManager
 
-#pragma mark - Singleton
-
 + (instancetype)sharedManager {
     static MediaManager *instance;
     static dispatch_once_t onceToken;
@@ -26,8 +24,6 @@
 
     return instance;
 }
-
-#pragma mark - Initialization
 
 - (instancetype)init {
     self = [super init];
@@ -54,7 +50,6 @@
     if (self.videoReader &&
         (self.videoReader.status == AVAssetReaderStatusReading ||
          self.videoReader.status == AVAssetReaderStatusUnknown)) {
-
         [self.videoReader cancelReading];
     }
 
@@ -234,7 +229,6 @@
     if (!self.isRunning ||
         self.mode != VCamModeVideo ||
         !self.videoOutput) {
-
         return NULL;
     }
 
@@ -249,7 +243,6 @@
 
         if (self.videoReader &&
             self.videoReader.status == AVAssetReaderStatusReading) {
-
             sample = [self.videoOutput copyNextSampleBuffer];
         }
     }
@@ -259,6 +252,84 @@
     }
 
     return sample;
+}
+
+#pragma mark - Frame Reading Test
+
+- (void)testVideoFrameReadingWithCompletion:
+    (void (^)(NSUInteger frameCount, BOOL success))completion {
+
+    dispatch_async(self.decodeQueue, ^{
+
+        NSUInteger frameCount = 0;
+        BOOL previousLoopSetting = self.loopPlayback;
+
+        self.loopPlayback = NO;
+        self.isRunning = NO;
+
+        [self resetReaders];
+
+        if (!self.videoReader ||
+            self.videoReader.status != AVAssetReaderStatusReading) {
+
+            NSLog(@"[VCam] Frame test could not start");
+
+            self.loopPlayback = previousLoopSetting;
+
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(0, NO);
+                });
+            }
+
+            return;
+        }
+
+        [self start];
+
+        while (self.isRunning) {
+
+            CMSampleBufferRef sample = [self nextVideoFrame];
+
+            if (!sample) {
+                break;
+            }
+
+            frameCount++;
+
+            CFRelease(sample);
+        }
+
+        AVAssetReaderStatus finalStatus = self.videoReader.status;
+
+        [self stop];
+
+        BOOL success =
+            (frameCount > 0 &&
+             finalStatus == AVAssetReaderStatusCompleted);
+
+        NSLog(@"[VCam] Frame test count: %lu",
+              (unsigned long)frameCount);
+
+        NSLog(@"[VCam] Frame test success: %@",
+              success ? @"YES" : @"NO");
+
+        self.loopPlayback = previousLoopSetting;
+
+        // 重新初始化读取器，准备后续使用
+        [self resetReaders];
+
+        if (self.videoReader &&
+            self.videoReader.status == AVAssetReaderStatusReading) {
+            [self start];
+        }
+
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(frameCount, success);
+            });
+        }
+    });
 }
 
 #pragma mark - Audio
@@ -276,7 +347,6 @@
         size.height <= 0 ||
         !isfinite(size.width) ||
         !isfinite(size.height)) {
-
         return NULL;
     }
 
@@ -402,4 +472,6 @@
 }
 
 @end
+
+
 
