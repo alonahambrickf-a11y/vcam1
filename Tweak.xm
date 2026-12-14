@@ -1,8 +1,6 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import "MediaPicker.h"
-#import "MediaManager.h"
 
 @interface VCamFloatingButton : UIButton
 @end
@@ -13,6 +11,7 @@
            withEvent:(UIEvent *)event {
 
     UITouch *touch = touches.anyObject;
+
     if (!touch || !self.superview) {
         return;
     }
@@ -24,11 +23,11 @@
     center.x += current.x - previous.x;
     center.y += current.y - previous.y;
 
-    CGFloat halfWidth = self.bounds.size.width / 2.0;
-    CGFloat halfHeight = self.bounds.size.height / 2.0;
+    CGFloat halfWidth = CGRectGetWidth(self.bounds) / 2.0;
+    CGFloat halfHeight = CGRectGetHeight(self.bounds) / 2.0;
 
-    CGFloat maxX = self.superview.bounds.size.width - halfWidth;
-    CGFloat maxY = self.superview.bounds.size.height - halfHeight;
+    CGFloat maxX = CGRectGetWidth(self.superview.bounds) - halfWidth;
+    CGFloat maxY = CGRectGetHeight(self.superview.bounds) - halfHeight;
 
     center.x = MAX(halfWidth, MIN(center.x, maxX));
     center.y = MAX(halfHeight, MIN(center.y, maxY));
@@ -40,71 +39,47 @@
 
 @interface VCamInstaller : NSObject
 + (void)installButton;
-+ (void)scheduleRetry;
-+ (void)buttonTapped:(UIButton *)sender;
 @end
 
 @implementation VCamInstaller
-
-+ (UIWindow *)activeWindow {
-
-    UIApplication *application = [UIApplication sharedApplication];
-
-    for (UIScene *scene in application.connectedScenes) {
-
-        if (scene.activationState != UISceneActivationStateForegroundActive) {
-            continue;
-        }
-
-        if (![scene isKindOfClass:[UIWindowScene class]]) {
-            continue;
-        }
-
-        UIWindowScene *windowScene = (UIWindowScene *)scene;
-
-        for (UIWindow *window in windowScene.windows) {
-            if (window.isKeyWindow && !window.hidden &&
-                window.alpha > 0.0) {
-                return window;
-            }
-        }
-
-        for (UIWindow *window in windowScene.windows) {
-            if (!window.hidden && window.alpha > 0.0 &&
-                window.windowLevel == UIWindowLevelNormal) {
-                return window;
-            }
-        }
-    }
-
-    return nil;
-}
-
-+ (void)scheduleRetry {
-
-    dispatch_after(
-        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-        dispatch_get_main_queue(), ^{
-            [self installButton];
-        }
-    );
-}
 
 + (void)installButton {
 
     dispatch_async(dispatch_get_main_queue(), ^{
 
-        UIWindow *targetWindow = [self activeWindow];
+        UIApplication *application = [UIApplication sharedApplication];
+        UIWindow *targetWindow = nil;
+
+        for (UIScene *scene in application.connectedScenes) {
+
+            if (scene.activationState != UISceneActivationStateForegroundActive) {
+                continue;
+            }
+
+            if (![scene isKindOfClass:[UIWindowScene class]]) {
+                continue;
+            }
+
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+
+            for (UIWindow *window in windowScene.windows) {
+                if (window.isKeyWindow && !window.hidden && window.alpha > 0) {
+                    targetWindow = window;
+                    break;
+                }
+            }
+
+            if (targetWindow) {
+                break;
+            }
+        }
 
         if (!targetWindow) {
-            NSLog(@"[VCam] Window not ready, retrying");
-            [self scheduleRetry];
+            NSLog(@"[VCam] No active window");
             return;
         }
 
-        UIView *existing = [targetWindow viewWithTag:20261214];
-
-        if (existing) {
+        if ([targetWindow viewWithTag:20261214]) {
             return;
         }
 
@@ -135,51 +110,22 @@
 
         button.titleLabel.font = [UIFont boldSystemFontOfSize:15];
 
-        [button addTarget:self
-                   action:@selector(buttonTapped:)
-         forControlEvents:UIControlEventTouchUpInside];
-
+        // 当前仅做按钮显示测试，不绑定视频选择功能。
         [targetWindow addSubview:button];
 
-        NSLog(@"[VCam] Floating button installed");
+        NSLog(@"[VCam] Minimal test button installed");
     });
-}
-
-+ (void)buttonTapped:(UIButton *)sender {
-
-    UIViewController *top = sender.window.rootViewController;
-
-    while (top.presentedViewController) {
-        top = top.presentedViewController;
-    }
-
-    if (!top) {
-        NSLog(@"[VCam] No view controller");
-        return;
-    }
-
-    [MediaPicker presentFromViewController:top];
 }
 
 @end
 
 %ctor {
     @autoreleasepool {
-
-        NSLog(@"[VCam] Tweak loaded");
+        NSLog(@"[VCam] Minimal test loaded");
 
         dispatch_async(dispatch_get_main_queue(), ^{
             [VCamInstaller installButton];
         });
-
-        [[NSNotificationCenter defaultCenter]
-         addObserverForName:UIApplicationDidBecomeActiveNotification
-                     object:nil
-                      queue:[NSOperationQueue mainQueue]
-                 usingBlock:^(__unused NSNotification *notification) {
-
-            [VCamInstaller installButton];
-        }];
     }
 }
 
