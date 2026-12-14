@@ -14,6 +14,8 @@
 
 @implementation MediaManager
 
+#pragma mark - Singleton
+
 + (instancetype)sharedManager {
     static MediaManager *instance;
     static dispatch_once_t onceToken;
@@ -24,6 +26,8 @@
 
     return instance;
 }
+
+#pragma mark - Initialization
 
 - (instancetype)init {
     self = [super init];
@@ -50,6 +54,7 @@
     if (self.videoReader &&
         (self.videoReader.status == AVAssetReaderStatusReading ||
          self.videoReader.status == AVAssetReaderStatusUnknown)) {
+
         [self.videoReader cancelReading];
     }
 
@@ -229,6 +234,7 @@
     if (!self.isRunning ||
         self.mode != VCamModeVideo ||
         !self.videoOutput) {
+
         return NULL;
     }
 
@@ -243,6 +249,7 @@
 
         if (self.videoReader &&
             self.videoReader.status == AVAssetReaderStatusReading) {
+
             sample = [self.videoOutput copyNextSampleBuffer];
         }
     }
@@ -316,7 +323,6 @@
 
         self.loopPlayback = previousLoopSetting;
 
-        // 重新初始化读取器，准备后续使用
         [self resetReaders];
 
         if (self.videoReader &&
@@ -347,6 +353,7 @@
         size.height <= 0 ||
         !isfinite(size.width) ||
         !isfinite(size.height)) {
+
         return NULL;
     }
 
@@ -472,6 +479,7 @@
 }
 
 @end
+
 
 
 
