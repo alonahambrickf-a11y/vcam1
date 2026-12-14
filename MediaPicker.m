@@ -9,7 +9,35 @@
 
 @implementation MediaPicker
 
++ (void)showStatus:(NSString *)message
+    fromViewController:(UIViewController *)viewController {
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+
+        UIAlertController *alert =
+            [UIAlertController alertControllerWithTitle:@"VCam"
+                                                message:message
+                                         preferredStyle:UIAlertControllerStyleAlert];
+
+        [alert addAction:
+            [UIAlertAction actionWithTitle:@"确定"
+                                     style:UIAlertActionStyleDefault
+                                   handler:nil]];
+
+        UIViewController *top = viewController;
+
+        while (top.presentedViewController) {
+            top = top.presentedViewController;
+        }
+
+        [top presentViewController:alert
+                          animated:YES
+                        completion:nil];
+    });
+}
+
 + (void)presentFromViewController:(UIViewController *)viewController {
+
     if (!viewController) {
         return;
     }
@@ -59,12 +87,18 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         return;
     }
 
+    UIViewController *presenter =
+        picker.presentingViewController;
+
     [provider loadFileRepresentationForTypeIdentifier:@"public.movie"
                                     completionHandler:
      ^(NSURL * _Nullable url, NSError * _Nullable error) {
 
         if (error || !url) {
             NSLog(@"[VCam] Video loading failed: %@", error);
+
+            [MediaPicker showStatus:@"视频文件读取失败"
+                 fromViewController:presenter];
             return;
         }
 
@@ -92,6 +126,9 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
         if (!copied) {
             NSLog(@"[VCam] Video copy failed: %@", copyError);
+
+            [MediaPicker showStatus:@"视频复制失败"
+                 fromViewController:presenter];
             return;
         }
 
@@ -104,18 +141,24 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
             if (!success) {
                 NSLog(@"[VCam] Video initialization failed");
+
+                [MediaPicker showStatus:@"视频加载失败，请尝试其他视频"
+                     fromViewController:presenter];
                 return;
             }
 
             [manager start];
 
-            NSLog(@"[VCam] Video playback is ready: %@",
-                  destinationURL.path);
+            NSLog(@"[VCam] Video playback is ready");
+
+            [MediaPicker showStatus:@"视频已成功加载！VCam 解码器已准备就绪。"
+                 fromViewController:presenter];
         }];
     }];
 }
 
 @end
+
 
 
 
