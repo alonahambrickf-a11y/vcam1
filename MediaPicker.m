@@ -24,7 +24,7 @@
 
     PHPickerViewController *controller =
         [[PHPickerViewController alloc]
-         initWithConfiguration:configuration];
+            initWithConfiguration:configuration];
 
     controller.delegate = picker;
 
@@ -99,15 +99,23 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
         manager.loopPlayback = YES;
 
-        [manager loadMediaFromURL:destinationURL];
+        [manager loadMediaFromURL:destinationURL
+                       completion:^(BOOL success) {
 
-        [manager start];
+            if (!success) {
+                NSLog(@"[VCam] Video initialization failed");
+                return;
+            }
 
-        NSLog(@"[VCam] Video submitted to MediaManager: %@",
-              destinationURL.path);
+            [manager start];
+
+            NSLog(@"[VCam] Video playback is ready: %@",
+                  destinationURL.path);
+        }];
     }];
 }
 
 @end
+
 
 
