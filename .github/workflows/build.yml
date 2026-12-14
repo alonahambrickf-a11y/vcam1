@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: macos-14
 
     steps:
       - name: Checkout source
@@ -17,38 +17,63 @@ jobs:
 
       - name: Install prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bash curl build-essential fakeroot rsync perl zip git libxml2 xz-utils dpkg-dev
+          brew install dpkg ldid
 
       - name: Install Theos
         run: |
           export THEOS="$HOME/theos"
-          export CI=true
-          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
 
-      - name: Verify toolchain
+          git clone --depth 1 --recursive \
+            https://github.com/theos/theos.git "$THEOS"
+
+          mkdir -p "$THEOS/sdks"
+
+      - name: Download iOS SDKs
+        run: |
+          git clone --depth 1 \
+            https://github.com/theos/sdks.git \
+            "$RUNNER_TEMP/theos-sdks"
+
+          find "$RUNNER_TEMP/theos-sdks" \
+            -maxdepth 1 -type d -name "*.sdk" \
+            -exec cp -R {} "$HOME/theos/sdks/" \;
+
+      - name: Verify SDK
         run: |
           export THEOS="$HOME/theos"
-          ls -la "$THEOS"
+
+          echo "Installed SDKs:"
           ls -la "$THEOS/sdks"
+
+          test -d "$THEOS/sdks/iPhoneOS16.5.sdk"
 
       - name: Fix package script permissions
         run: |
-          chmod 755 layout/DEBIAN/postinst
-          chmod 755 layout/DEBIAN/postrm
+          if [ -f layout/DEBIAN/postinst ]; then
+            chmod 755 layout/DEBIAN/postinst
+          fi
+
+          if [ -f layout/DEBIAN/postrm ]; then
+            chmod 755 layout/DEBIAN/postrm
+          fi
 
       - name: Build Rootless DEB
         run: |
           export THEOS="$HOME/theos"
           export THEOS_PACKAGE_SCHEME=rootless
+
           make clean
           make package FINALPACKAGE=1
 
       - name: Check DEB package
         run: |
           mkdir -p output
-          find packages -type f -name "*.deb" -exec cp {} output/ \;
+
+          find packages -type f -name "*.deb" \
+            -exec cp {} output/ \;
+
           test -n "$(ls output/*.deb)"
+
           dpkg-deb -I output/*.deb
           dpkg-deb -c output/*.deb
 
