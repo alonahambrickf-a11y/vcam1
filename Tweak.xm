@@ -25,6 +25,48 @@ static void VCamLogStack(NSString *event) {
           [NSThread.callStackSymbols componentsJoinedByString:@"\n"]);
 }
 
+
+static UIViewController *VCamTopViewController(UIViewController *root) {
+    UIViewController *top = root;
+    if (!top) return nil;
+
+    while (YES) {
+        if (top.presentedViewController && !top.presentedViewController.isBeingDismissed) {
+            top = top.presentedViewController;
+            continue;
+        }
+
+        if ([top isKindOfClass:[UINavigationController class]]) {
+            UIViewController *visible = ((UINavigationController *)top).visibleViewController;
+            if (visible && visible != top) { top = visible; continue; }
+        }
+
+        if ([top isKindOfClass:[UITabBarController class]]) {
+            UIViewController *selected = ((UITabBarController *)top).selectedViewController;
+            if (selected && selected != top) { top = selected; continue; }
+        }
+
+        if ([top isKindOfClass:[UISplitViewController class]]) {
+            UIViewController *last = ((UISplitViewController *)top).viewControllers.lastObject;
+            if (last && last != top) { top = last; continue; }
+        }
+
+        break;
+    }
+
+    return top;
+}
+
+static BOOL VCamHasPresentedController(UIViewController *root) {
+    UIViewController *cursor = root;
+    while (cursor) {
+        UIViewController *presented = cursor.presentedViewController;
+        if (!presented || presented.isBeingDismissed) return NO;
+        return YES;
+    }
+    return NO;
+}
+
 #pragma mark - Entry
 
 @interface VCamEntry : NSObject
@@ -62,13 +104,24 @@ static void VCamLogStack(NSString *event) {
             return;
         }
 
-        UIViewController *top = root;
-        while (top.presentedViewController) {
-            top = top.presentedViewController;
+        UIView *floatingButton = [keyWindow viewWithTag:VCamButtonTag];
+        floatingButton.hidden = YES;
+
+        UIViewController *top = VCamTopViewController(root);
+        if (!top || !top.view.window) {
+            NSLog(@"[VCam] No visible presenter for video picker");
+            floatingButton.hidden = NO;
+            return;
         }
 
+        if (top.isBeingPresented || top.isBeingDismissed || top.presentedViewController) {
+            NSLog(@"[VCam] Presenter is busy: %@", NSStringFromClass([top class]));
+            floatingButton.hidden = NO;
+            return;
+        }
+
+        NSLog(@"[VCam] Presenting picker from %@", NSStringFromClass([top class]));
         [MediaPicker presentFromViewController:top];
-        NSLog(@"[VCam] Media picker requested");
     });
 }
 
@@ -218,6 +271,13 @@ static void VCamLogStack(NSString *event) {
 
     VCamLogWindow(@"INSTALL TARGET", targetWindow);
 
+    // Do not force the floating button above a presented controller such as PHPicker.
+    if (VCamHasPresentedController(targetWindow.rootViewController)) {
+        UIView *activeButton = [targetWindow viewWithTag:VCamButtonTag];
+        activeButton.hidden = YES;
+        return;
+    }
+
     UIView *existing = [targetWindow viewWithTag:VCamButtonTag];
 
     if ([existing isKindOfClass:[VCamFloatingButton class]]) {
@@ -228,7 +288,7 @@ static void VCamLogStack(NSString *event) {
     if (self.button && self.button.superview == targetWindow) {
         self.button.hidden = NO;
         self.button.alpha = 1.0;
-        self.button.layer.zPosition = 10000.0;
+        self.button.layer.zPosition = 0.0;
         [targetWindow bringSubviewToFront:self.button];
         self.installedWindow = targetWindow;
         return;
@@ -255,7 +315,7 @@ static void VCamLogStack(NSString *event) {
 
     button.layer.cornerRadius = 12.0;
     button.clipsToBounds = YES;
-    button.layer.zPosition = 10000.0;
+    button.layer.zPosition = 0.0;
 
     [button setTitle:@"VCam" forState:UIControlStateNormal];
     [button setTitleColor:UIColor.whiteColor
@@ -307,6 +367,13 @@ static void VCamLogStack(NSString *event) {
 
         if (!target) return;
 
+        // A modal picker must stay above the floating button. Hide the button
+        // while any controller is presented; it will be restored after dismissal.
+        if (VCamHasPresentedController(target.rootViewController)) {
+            strongSelf.button.hidden = YES;
+            return;
+        }
+
         if (!strongSelf.button ||
             strongSelf.button.superview != target ||
             strongSelf.button.hidden ||
@@ -317,7 +384,7 @@ static void VCamLogStack(NSString *event) {
         } else {
             // TikTok may add new views above the button after launch.
             // Reassert the button's front position within the active key window.
-            strongSelf.button.layer.zPosition = 10000.0;
+            strongSelf.button.layer.zPosition = 0.0;
             [target bringSubviewToFront:strongSelf.button];
         }
     }];
