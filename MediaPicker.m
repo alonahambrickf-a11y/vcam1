@@ -1,7 +1,7 @@
 
 #import "MediaPicker.h"
+#import "MediaManager.h"
 #import <PhotosUI/PhotosUI.h>
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 
 @interface MediaPicker () <PHPickerViewControllerDelegate>
@@ -68,8 +68,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             return;
         }
 
-        NSURL *sourceURL = url;
-
         NSURL *cacheDirectory =
             [[NSFileManager defaultManager]
              URLsForDirectory:NSCachesDirectory
@@ -88,7 +86,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
                                error:nil];
 
         BOOL copied =
-            [fileManager copyItemAtURL:sourceURL
+            [fileManager copyItemAtURL:url
                                  toURL:destinationURL
                                  error:&copyError];
 
@@ -97,8 +95,19 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             return;
         }
 
-        NSLog(@"[VCam] Video saved: %@", destinationURL.path);
+        MediaManager *manager = [MediaManager sharedManager];
+
+        manager.loopPlayback = YES;
+
+        [manager loadMediaFromURL:destinationURL];
+
+        [manager start];
+
+        NSLog(@"[VCam] Video submitted to MediaManager: %@",
+              destinationURL.path);
     }];
 }
 
 @end
+
+
