@@ -1,4 +1,3 @@
-
 #import "MediaPicker.h"
 #import "MediaManager.h"
 #import <PhotosUI/PhotosUI.h>
@@ -48,33 +47,44 @@
 + (void)presentFromViewController:(UIViewController *)viewController {
 
     if (!viewController) {
+        NSLog(@"[VCam] Cannot present picker: view controller is nil");
         return;
     }
 
-    PHPickerConfiguration *configuration =
-        [[PHPickerConfiguration alloc] init];
+    dispatch_async(dispatch_get_main_queue(), ^{
 
-    configuration.filter = [PHPickerFilter videosFilter];
-    configuration.selectionLimit = 1;
+        PHPickerConfiguration *configuration =
+            [[PHPickerConfiguration alloc] init];
 
-    MediaPicker *picker = [[MediaPicker alloc] init];
+        configuration.filter = [PHPickerFilter videosFilter];
+        configuration.selectionLimit = 1;
 
-    PHPickerViewController *controller =
-        [[PHPickerViewController alloc]
-            initWithConfiguration:configuration];
+        MediaPicker *picker = [[MediaPicker alloc] init];
 
-    controller.delegate = picker;
+        PHPickerViewController *controller =
+            [[PHPickerViewController alloc]
+                initWithConfiguration:configuration];
 
-    objc_setAssociatedObject(
-        controller,
-        "VCamMediaPicker",
-        picker,
-        OBJC_ASSOCIATION_RETAIN_NONATOMIC
-    );
+        controller.delegate = picker;
 
-    [viewController presentViewController:controller
-                                 animated:YES
-                               completion:nil];
+        objc_setAssociatedObject(
+            controller,
+            "VCamMediaPicker",
+            picker,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        );
+
+        UIViewController *top = viewController;
+        while (top.presentedViewController) {
+            top = top.presentedViewController;
+        }
+
+        NSLog(@"[VCam] Presenting video picker from %@", NSStringFromClass([top class]));
+
+        [top presentViewController:controller
+                           animated:YES
+                         completion:nil];
+    });
 }
 
 #pragma mark - Video Selection
@@ -82,8 +92,7 @@
 - (void)picker:(PHPickerViewController *)picker
 didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
-    UIViewController *presenter =
-        picker.presentingViewController;
+    UIViewController *presenter = picker.presentingViewController;
 
     [picker dismissViewControllerAnimated:YES completion:nil];
 
@@ -100,9 +109,10 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
         [MediaPicker showStatus:@"选择的文件不是视频"
              fromViewController:presenter];
-
         return;
     }
+
+    NSLog(@"[VCam] Video selected; requesting file representation");
 
     [provider loadFileRepresentationForTypeIdentifier:@"public.movie"
                                     completionHandler:
@@ -114,7 +124,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
             [MediaPicker showStatus:@"视频文件读取失败"
                  fromViewController:presenter];
-
             return;
         }
 
@@ -127,13 +136,10 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             [cacheDirectory URLByAppendingPathComponent:
              @"VCamSelectedVideo.mov"];
 
-        NSFileManager *fileManager =
-            [NSFileManager defaultManager];
-
+        NSFileManager *fileManager = [NSFileManager defaultManager];
         NSError *copyError = nil;
 
-        [fileManager removeItemAtURL:destinationURL
-                               error:nil];
+        [fileManager removeItemAtURL:destinationURL error:nil];
 
         BOOL copied =
             [fileManager copyItemAtURL:url
@@ -146,14 +152,12 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
             [MediaPicker showStatus:@"视频复制失败"
                  fromViewController:presenter];
-
             return;
         }
 
         NSLog(@"[VCam] Video copied: %@", destinationURL);
 
         MediaManager *manager = [MediaManager sharedManager];
-
         manager.loopPlayback = YES;
 
         [manager loadMediaFromURL:destinationURL
@@ -163,44 +167,18 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
                 NSLog(@"[VCam] Video initialization failed");
 
-                [MediaPicker showStatus:
-                    @"视频加载失败，请尝试其他视频"
-                    fromViewController:presenter];
-
+                [MediaPicker showStatus:@"视频加载失败，请尝试其他视频"
+                     fromViewController:presenter];
                 return;
             }
 
-            NSLog(@"[VCam] Video loaded. Starting frame test.");
+            NSLog(@"[VCam] Video loaded successfully. Full-frame test skipped.");
 
-            [manager testVideoFrameReadingWithCompletion:
-             ^(NSUInteger frameCount, BOOL testSuccess) {
-
-                NSString *message;
-
-                if (testSuccess) {
-
-                    message = [NSString stringWithFormat:
-                        @"视频帧读取测试成功！\n\n成功读取：%lu 帧\n\n读取器已重新准备。",
-                        (unsigned long)frameCount];
-
-                } else {
-
-                    message = [NSString stringWithFormat:
-                        @"视频帧读取测试失败。\n\n成功读取：%lu 帧\n\n请检查视频格式或解码日志。",
-                        (unsigned long)frameCount];
-                }
-
-                NSLog(@"[VCam] %@", message);
-
-                [MediaPicker showStatus:message
-                     fromViewController:presenter];
-            }];
+            [MediaPicker showStatus:
+                @"视频加载成功！\n\n已跳过完整帧数测试。\n音频播放器已启动（如果素材包含音轨）。"
+                fromViewController:presenter];
         }];
     }];
 }
 
 @end
-
-
-
-
