@@ -23,6 +23,10 @@ typedef NS_ENUM(NSInteger, VCamMode) {
 + (nonnull instancetype)sharedManager;
 
 - (void)loadMediaFromURL:(nonnull NSURL *)url;
+
+- (void)loadMediaFromURL:(nonnull NSURL *)url
+              completion:(nullable void (^)(BOOL success))completion;
+
 - (void)resetReaders;
 
 - (nullable CMSampleBufferRef)nextVideoFrame
