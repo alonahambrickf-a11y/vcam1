@@ -10,6 +10,10 @@
 @property (nonatomic, strong, nullable) AVAssetReader *videoReader;
 @property (nonatomic, strong, nullable) AVAssetReaderTrackOutput *videoOutput;
 
+@property (nonatomic, copy, nullable) VCamVideoFrameHandler frameOutputHandler;
+@property (nonatomic, assign) BOOL frameOutputActive;
+@property (nonatomic, strong, nullable) dispatch_semaphore_t frameStopSemaphore;
+
 @end
 
 @implementation MediaManager
@@ -38,6 +42,7 @@
         _isRunning = NO;
         _videoSize = CGSizeMake(1280, 720);
         _videoDuration = kCMTimeZero;
+        _frameOutputActive = NO;
 
         _decodeQueue = dispatch_queue_create(
             "com.vcam.decode",
@@ -83,6 +88,8 @@
 
         return;
     }
+
+    [self stopFrameOutput];
 
     dispatch_async(self.decodeQueue, ^{
 
@@ -245,6 +252,8 @@
         self.loopPlayback &&
         self.videoReader.status == AVAssetReaderStatusCompleted) {
 
+        NSLog(@"[VCam] Video reached end. Restarting reader.");
+
         [self resetReaders];
 
         if (self.videoReader &&
@@ -261,10 +270,135 @@
     return sample;
 }
 
+#pragma mark - Frame Output State
+
+- (BOOL)shouldContinueFrameOutput {
+    @synchronized (self) {
+        return self.frameOutputActive && self.isRunning;
+    }
+}
+
+#pragma mark - Continuous Frame Output
+
+- (void)startFrameOutputWithHandler:(VCamVideoFrameHandler)handler {
+
+    if (!handler) {
+        NSLog(@"[VCam] Frame output handler is nil");
+        return;
+    }
+
+    [self stopFrameOutput];
+
+    dispatch_semaphore_t stopSemaphore =
+        dispatch_semaphore_create(0);
+
+    @synchronized (self) {
+        self.frameOutputActive = YES;
+        self.frameStopSemaphore = stopSemaphore;
+        self.frameOutputHandler = [handler copy];
+    }
+
+    dispatch_async(self.decodeQueue, ^{
+
+        if (!self.videoReader ||
+            self.videoReader.status != AVAssetReaderStatusReading ||
+            self.mode != VCamModeVideo) {
+
+            NSLog(@"[VCam] Frame output cannot start: video not ready");
+
+            [self stopFrameOutput];
+            return;
+        }
+
+        [self start];
+
+        NSLog(@"[VCam] Continuous frame output started");
+
+        while ([self shouldContinueFrameOutput]) {
+
+            CMSampleBufferRef sample = [self nextVideoFrame];
+
+            if (!sample) {
+                NSLog(@"[VCam] Frame output ended");
+                break;
+            }
+
+            CMTime duration = CMSampleBufferGetDuration(sample);
+            double seconds = CMTimeGetSeconds(duration);
+
+            if (!isfinite(seconds) || seconds <= 0.0) {
+                seconds = 1.0 / 30.0;
+            }
+
+            // 防止异常时间戳导致等待过长。
+            seconds = MIN(MAX(seconds, 0.001), 1.0);
+
+            VCamVideoFrameHandler callback = self.frameOutputHandler;
+
+            if (callback && [self shouldContinueFrameOutput]) {
+                /*
+                 * sample 是 copyNextSampleBuffer 返回的已持有对象。
+                 * 所有权交给回调接收方。
+                 * 接收方处理完毕后必须 CFRelease(sample)。
+                 */
+                callback(sample);
+            } else {
+                CFRelease(sample);
+            }
+
+            // 根据源视频帧时长进行节奏控制。
+            // stopFrameOutput 可以通过信号提前结束等待。
+            dispatch_time_t deadline = dispatch_time(
+                DISPATCH_TIME_NOW,
+                (int64_t)(seconds * NSEC_PER_SEC)
+            );
+
+            long waitResult =
+                dispatch_semaphore_wait(stopSemaphore, deadline);
+
+            if (waitResult == 0) {
+                break;
+            }
+        }
+
+        @synchronized (self) {
+            self.frameOutputActive = NO;
+            self.isRunning = NO;
+            self.frameOutputHandler = nil;
+
+            if (self.frameStopSemaphore == stopSemaphore) {
+                self.frameStopSemaphore = nil;
+            }
+        }
+
+        NSLog(@"[VCam] Continuous frame output stopped");
+    });
+}
+
+#pragma mark - Stop Frame Output
+
+- (void)stopFrameOutput {
+
+    dispatch_semaphore_t semaphore = nil;
+
+    @synchronized (self) {
+        self.frameOutputActive = NO;
+        self.isRunning = NO;
+
+        semaphore = self.frameStopSemaphore;
+    }
+
+    if (semaphore) {
+        dispatch_semaphore_signal(semaphore);
+    }
+}
+
 #pragma mark - Frame Reading Test
 
 - (void)testVideoFrameReadingWithCompletion:
     (void (^)(NSUInteger frameCount, BOOL success))completion {
+
+    [self stopFrameOutput];
 
     dispatch_async(self.decodeQueue, ^{
 
@@ -473,13 +607,9 @@
 }
 
 - (void)stop {
-    self.isRunning = NO;
+    [self stopFrameOutput];
 
     NSLog(@"[VCam] Playback stopped");
 }
 
 @end
-
-
-
-
