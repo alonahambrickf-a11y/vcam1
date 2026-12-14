@@ -1,7 +1,6 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-
 #import "MediaPicker.h"
 #import "MediaManager.h"
 
@@ -14,20 +13,16 @@
            withEvent:(UIEvent *)event {
 
     UITouch *touch = touches.anyObject;
+    if (!touch || !self.superview) {
+        return;
+    }
 
-    CGPoint current =
-        [touch locationInView:self.superview];
-
-    CGPoint previous =
-        [touch previousLocationInView:self.superview];
-
-    CGFloat dx = current.x - previous.x;
-    CGFloat dy = current.y - previous.y;
+    CGPoint current = [touch locationInView:self.superview];
+    CGPoint previous = [touch previousLocationInView:self.superview];
 
     CGPoint center = self.center;
-
-    center.x += dx;
-    center.y += dy;
+    center.x += current.x - previous.x;
+    center.y += current.y - previous.y;
 
     CGFloat halfWidth = self.bounds.size.width / 2.0;
     CGFloat halfHeight = self.bounds.size.height / 2.0;
@@ -44,48 +39,72 @@
 @end
 
 @interface VCamInstaller : NSObject
++ (void)installButton;
++ (void)scheduleRetry;
++ (void)buttonTapped:(UIButton *)sender;
 @end
 
 @implementation VCamInstaller
+
++ (UIWindow *)activeWindow {
+
+    UIApplication *application = [UIApplication sharedApplication];
+
+    for (UIScene *scene in application.connectedScenes) {
+
+        if (scene.activationState != UISceneActivationStateForegroundActive) {
+            continue;
+        }
+
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+
+        for (UIWindow *window in windowScene.windows) {
+            if (window.isKeyWindow && !window.hidden &&
+                window.alpha > 0.0) {
+                return window;
+            }
+        }
+
+        for (UIWindow *window in windowScene.windows) {
+            if (!window.hidden && window.alpha > 0.0 &&
+                window.windowLevel == UIWindowLevelNormal) {
+                return window;
+            }
+        }
+    }
+
+    return nil;
+}
+
++ (void)scheduleRetry {
+
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+            [self installButton];
+        }
+    );
+}
 
 + (void)installButton {
 
     dispatch_async(dispatch_get_main_queue(), ^{
 
-        UIWindow *targetWindow = nil;
-
-        for (UIScene *scene in
-             [UIApplication sharedApplication].connectedScenes) {
-
-            if (scene.activationState !=
-                UISceneActivationStateForegroundActive) {
-                continue;
-            }
-
-            if (![scene isKindOfClass:[UIWindowScene class]]) {
-                continue;
-            }
-
-            UIWindowScene *windowScene = (UIWindowScene *)scene;
-
-            for (UIWindow *window in windowScene.windows) {
-                if (window.isKeyWindow) {
-                    targetWindow = window;
-                    break;
-                }
-            }
-
-            if (targetWindow) {
-                break;
-            }
-        }
+        UIWindow *targetWindow = [self activeWindow];
 
         if (!targetWindow) {
-            NSLog(@"[VCam] No active window");
+            NSLog(@"[VCam] Window not ready, retrying");
+            [self scheduleRetry];
             return;
         }
 
-        if ([targetWindow viewWithTag:20261214]) {
+        UIView *existing = [targetWindow viewWithTag:20261214];
+
+        if (existing) {
             return;
         }
 
@@ -93,8 +112,9 @@
             [VCamFloatingButton buttonWithType:UIButtonTypeSystem];
 
         button.tag = 20261214;
+
         button.frame = CGRectMake(
-            targetWindow.bounds.size.width - 85,
+            MAX(10, targetWindow.bounds.size.width - 85),
             targetWindow.bounds.size.height * 0.55,
             65,
             42
@@ -113,8 +133,7 @@
         [button setTitleColor:UIColor.whiteColor
                      forState:UIControlStateNormal];
 
-        button.titleLabel.font =
-            [UIFont boldSystemFontOfSize:15];
+        button.titleLabel.font = [UIFont boldSystemFontOfSize:15];
 
         [button addTarget:self
                    action:@selector(buttonTapped:)
