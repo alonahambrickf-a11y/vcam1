@@ -12,27 +12,27 @@
 
     UITouch *touch = touches.anyObject;
 
-    if (!touch || !self.superview) {
-        return;
+    if (touch && self.superview) {
+        CGPoint current = [touch locationInView:self.superview];
+        CGPoint previous = [touch previousLocationInView:self.superview];
+
+        CGPoint center = self.center;
+        center.x += current.x - previous.x;
+        center.y += current.y - previous.y;
+
+        CGFloat halfW = self.bounds.size.width / 2.0;
+        CGFloat halfH = self.bounds.size.height / 2.0;
+
+        CGFloat maxX = self.superview.bounds.size.width - halfW;
+        CGFloat maxY = self.superview.bounds.size.height - halfH;
+
+        center.x = MAX(halfW, MIN(center.x, maxX));
+        center.y = MAX(halfH, MIN(center.y, maxY));
+
+        self.center = center;
     }
 
-    CGPoint current = [touch locationInView:self.superview];
-    CGPoint previous = [touch previousLocationInView:self.superview];
-
-    CGPoint center = self.center;
-    center.x += current.x - previous.x;
-    center.y += current.y - previous.y;
-
-    CGFloat halfWidth = CGRectGetWidth(self.bounds) / 2.0;
-    CGFloat halfHeight = CGRectGetHeight(self.bounds) / 2.0;
-
-    CGFloat maxX = CGRectGetWidth(self.superview.bounds) - halfWidth;
-    CGFloat maxY = CGRectGetHeight(self.superview.bounds) - halfHeight;
-
-    center.x = MAX(halfWidth, MIN(center.x, maxX));
-    center.y = MAX(halfHeight, MIN(center.y, maxY));
-
-    self.center = center;
+    [super touchesMoved:touches withEvent:event];
 }
 
 @end
@@ -47,12 +47,13 @@
 
     dispatch_async(dispatch_get_main_queue(), ^{
 
-        UIApplication *application = [UIApplication sharedApplication];
+        UIApplication *app = [UIApplication sharedApplication];
         UIWindow *targetWindow = nil;
 
-        for (UIScene *scene in application.connectedScenes) {
+        for (UIScene *scene in app.connectedScenes) {
 
-            if (scene.activationState != UISceneActivationStateForegroundActive) {
+            if (scene.activationState !=
+                UISceneActivationStateForegroundActive) {
                 continue;
             }
 
@@ -60,26 +61,25 @@
                 continue;
             }
 
-            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            UIWindowScene *ws = (UIWindowScene *)scene;
 
-            for (UIWindow *window in windowScene.windows) {
-                if (window.isKeyWindow && !window.hidden && window.alpha > 0) {
-                    targetWindow = window;
-                    break;
+            for (UIWindow *window in ws.windows) {
+
+                if ([window viewWithTag:20261214]) {
+                    NSLog(@"[VCam] Button already exists");
+                    return;
                 }
-            }
 
-            if (targetWindow) {
-                break;
+                if (window.isKeyWindow &&
+                    !window.hidden &&
+                    window.alpha > 0) {
+                    targetWindow = window;
+                }
             }
         }
 
         if (!targetWindow) {
-            NSLog(@"[VCam] No active window");
-            return;
-        }
-
-        if ([targetWindow viewWithTag:20261214]) {
+            NSLog(@"[VCam] No active key window");
             return;
         }
 
@@ -108,12 +108,12 @@
         [button setTitleColor:UIColor.whiteColor
                      forState:UIControlStateNormal];
 
-        button.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+        button.titleLabel.font =
+            [UIFont boldSystemFontOfSize:15];
 
-        // 当前仅做按钮显示测试，不绑定视频选择功能。
         [targetWindow addSubview:button];
 
-        NSLog(@"[VCam] Minimal test button installed");
+        NSLog(@"[VCam] Button installed successfully");
     });
 }
 
@@ -121,11 +121,31 @@
 
 %ctor {
     @autoreleasepool {
-        NSLog(@"[VCam] Minimal test loaded");
 
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [VCamInstaller installButton];
-        });
+        NSLog(@"[VCam] Lifecycle test loaded");
+
+        [[NSNotificationCenter defaultCenter]
+         addObserverForName:UIApplicationDidBecomeActiveNotification
+                     object:nil
+                      queue:[NSOperationQueue mainQueue]
+                 usingBlock:^(__unused NSNotification *notification) {
+
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW,
+                              (int64_t)(500 * NSEC_PER_MSEC)),
+                dispatch_get_main_queue(), ^{
+                    [VCamInstaller installButton];
+                }
+            );
+        }];
+
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW,
+                          (int64_t)(1 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+                [VCamInstaller installButton];
+            }
+        );
     }
 }
 
