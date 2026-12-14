@@ -10,9 +10,15 @@
 @property (nonatomic, strong, nullable) AVAssetReader *videoReader;
 @property (nonatomic, strong, nullable) AVAssetReaderTrackOutput *videoOutput;
 
+@property (nonatomic, strong, nullable) AVPlayer *audioPlayer;
+@property (nonatomic, strong, nullable) AVPlayerLooper *audioLooper;
+
 @property (nonatomic, copy, nullable) VCamVideoFrameHandler frameOutputHandler;
 @property (nonatomic, assign) BOOL frameOutputActive;
 @property (nonatomic, strong, nullable) dispatch_semaphore_t frameStopSemaphore;
+
+- (void)startAudioPlaybackForURL:(NSURL *)url;
+- (void)stopAudioPlayback;
 
 @end
 
@@ -90,6 +96,7 @@
     }
 
     [self stopFrameOutput];
+    [self stopAudioPlayback];
 
     dispatch_async(self.decodeQueue, ^{
 
@@ -169,12 +176,84 @@
               size.width,
               size.height);
 
-        if (completion) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self startAudioPlaybackForURL:url];
+
+            if (completion) {
                 completion(YES);
-            });
-        }
+            }
+        });
     });
+}
+
+#pragma mark - Audio Playback
+
+- (void)startAudioPlaybackForURL:(NSURL *)url {
+
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self startAudioPlaybackForURL:url];
+        });
+        return;
+    }
+
+    if (!url || !url.isFileURL) {
+        NSLog(@"[VCam-AUDIO] Invalid media URL");
+        return;
+    }
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    NSArray<AVAssetTrack *> *audioTracks =
+        [asset tracksWithMediaType:AVMediaTypeAudio];
+
+    if (audioTracks.count == 0) {
+        NSLog(@"[VCam-AUDIO] No audio track found in selected video");
+        return;
+    }
+
+    // AVPlayer 使用系统现有音频会话，避免在 TikTok 内强制切换
+    // AudioSession 类别，从而影响麦克风或直播音频。
+    AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+
+    if (self.loopPlayback) {
+        AVQueuePlayer *queuePlayer =
+            [[AVQueuePlayer alloc] initWithItems:@[]];
+
+        queuePlayer.volume = 1.0;
+        self.audioPlayer = queuePlayer;
+        self.audioLooper =
+            [AVPlayerLooper playerLooperWithPlayer:queuePlayer
+                                      templateItem:item];
+    } else {
+        AVPlayer *player = [AVPlayer playerWithPlayerItem:item];
+        player.volume = 1.0;
+        self.audioPlayer = player;
+    }
+
+    [self.audioPlayer play];
+
+    NSLog(@"[VCam-AUDIO] Local audio playback started");
+}
+
+- (void)stopAudioPlayback {
+
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self stopAudioPlayback];
+        });
+        return;
+    }
+
+    [self.audioPlayer pause];
+
+    if ([self.audioPlayer isKindOfClass:[AVQueuePlayer class]]) {
+        [(AVQueuePlayer *)self.audioPlayer removeAllItems];
+    }
+
+    self.audioLooper = nil;
+    self.audioPlayer = nil;
+
+    NSLog(@"[VCam-AUDIO] Local audio playback stopped");
 }
 
 #pragma mark - Reader Setup
@@ -608,6 +687,7 @@
 
 - (void)stop {
     [self stopFrameOutput];
+    [self stopAudioPlayback];
 
     NSLog(@"[VCam] Playback stopped");
 }
