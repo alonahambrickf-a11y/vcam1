@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-13
 
     steps:
       - name: Checkout source
@@ -82,4 +82,3 @@ jobs:
         with:
           name: VCam-Rootless-DEB
           path: output/*.deb
-
