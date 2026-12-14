@@ -12,61 +12,50 @@ typedef NS_ENUM(NSInteger, VCamMode) {
     VCamModeBlack = 2
 };
 
+// 视频帧输出回调。
+// 回调收到的 CMSampleBufferRef 由调用方持有，使用完毕必须 CFRelease。
+typedef void (^VCamVideoFrameHandler)(CMSampleBufferRef sampleBuffer);
+
 @interface MediaManager : NSObject
 
-#pragma mark - Properties
-
 @property (nonatomic, assign) VCamMode mode;
-
 @property (nonatomic, strong, nullable) AVAsset *currentAsset;
 
 @property (nonatomic, assign) CGSize videoSize;
-
 @property (nonatomic, assign) CMTime videoDuration;
 
 @property (nonatomic, assign) BOOL loopPlayback;
-
 @property (nonatomic, assign) BOOL isRunning;
 
-#pragma mark - Singleton
-
 + (nonnull instancetype)sharedManager;
-
-#pragma mark - Media Loading
 
 - (void)loadMediaFromURL:(nonnull NSURL *)url;
 
 - (void)loadMediaFromURL:(nonnull NSURL *)url
               completion:(nullable void (^)(BOOL success))completion;
 
-#pragma mark - Reader Control
-
 - (void)resetReaders;
 
 - (void)start;
-
 - (void)stop;
 
-#pragma mark - Video Frame Reading
+- (nullable CMSampleBufferRef)nextVideoFrame CF_RETURNS_RETAINED;
 
-- (nullable CMSampleBufferRef)nextVideoFrame
-    CF_RETURNS_RETAINED;
-
-- (nullable CMSampleBufferRef)nextAudioFrame
-    CF_RETURNS_RETAINED;
-
-#pragma mark - Frame Reading Test
+- (nullable CMSampleBufferRef)nextAudioFrame CF_RETURNS_RETAINED;
 
 - (void)testVideoFrameReadingWithCompletion:
     (nullable void (^)(NSUInteger frameCount, BOOL success))completion;
 
-#pragma mark - Black Frame Generation
+// 持续输出视频帧
+- (void)startFrameOutputWithHandler:(VCamVideoFrameHandler)handler;
+
+// 停止持续输出
+- (void)stopFrameOutput;
 
 - (nullable CMSampleBufferRef)generateBlackFrameWithSize:(CGSize)size
-                                         presentationTime:(CMTime)pts
+                                       presentationTime:(CMTime)pts
     CF_RETURNS_RETAINED;
 
 @end
 
 NS_ASSUME_NONNULL_END
-
