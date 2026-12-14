@@ -2,8 +2,10 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import "MediaPicker.h"
+#import "MediaManager.h"
 
 static NSInteger const VCamButtonTag = 20261214;
+static BOOL VCamEnabled = NO;
 
 #pragma mark - Diagnostics
 
@@ -25,30 +27,42 @@ static void VCamLogStack(NSString *event) {
           [NSThread.callStackSymbols componentsJoinedByString:@"\n"]);
 }
 
-
 static UIViewController *VCamTopViewController(UIViewController *root) {
     UIViewController *top = root;
     if (!top) return nil;
 
     while (YES) {
-        if (top.presentedViewController && !top.presentedViewController.isBeingDismissed) {
+        if (top.presentedViewController &&
+            !top.presentedViewController.isBeingDismissed) {
             top = top.presentedViewController;
             continue;
         }
 
         if ([top isKindOfClass:[UINavigationController class]]) {
-            UIViewController *visible = ((UINavigationController *)top).visibleViewController;
-            if (visible && visible != top) { top = visible; continue; }
+            UIViewController *visible =
+                ((UINavigationController *)top).visibleViewController;
+            if (visible && visible != top) {
+                top = visible;
+                continue;
+            }
         }
 
         if ([top isKindOfClass:[UITabBarController class]]) {
-            UIViewController *selected = ((UITabBarController *)top).selectedViewController;
-            if (selected && selected != top) { top = selected; continue; }
+            UIViewController *selected =
+                ((UITabBarController *)top).selectedViewController;
+            if (selected && selected != top) {
+                top = selected;
+                continue;
+            }
         }
 
         if ([top isKindOfClass:[UISplitViewController class]]) {
-            UIViewController *last = ((UISplitViewController *)top).viewControllers.lastObject;
-            if (last && last != top) { top = last; continue; }
+            UIViewController *last =
+                ((UISplitViewController *)top).viewControllers.lastObject;
+            if (last && last != top) {
+                top = last;
+                continue;
+            }
         }
 
         break;
@@ -58,26 +72,215 @@ static UIViewController *VCamTopViewController(UIViewController *root) {
 }
 
 static BOOL VCamHasPresentedController(UIViewController *root) {
-    UIViewController *cursor = root;
-    while (cursor) {
-        UIViewController *presented = cursor.presentedViewController;
-        if (!presented || presented.isBeingDismissed) return NO;
-        return YES;
-    }
-    return NO;
+    UIViewController *top = VCamTopViewController(root);
+    return top.presentedViewController != nil &&
+           !top.presentedViewController.isBeingDismissed;
 }
 
 #pragma mark - Entry
 
 @interface VCamEntry : NSObject
++ (void)openControlPanel;
 + (void)openPicker;
 + (void)openPickerFromButton:(UIButton *)sender;
++ (void)showMessage:(NSString *)message
+              title:(NSString *)title
+     fromController:(UIViewController *)controller;
 @end
 
 @implementation VCamEntry
 
++ (void)showMessage:(NSString *)message
+              title:(NSString *)title
+     fromController:(UIViewController *)controller {
+
+    if (!controller) return;
+
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:title
+                                            message:message
+                                     preferredStyle:UIAlertControllerStyleAlert];
+
+    [alert addAction:
+        [UIAlertAction actionWithTitle:@"知道了"
+                                 style:UIAlertActionStyleDefault
+                               handler:nil]];
+
+    [controller presentViewController:alert animated:YES completion:nil];
+}
+
 + (void)openPickerFromButton:(UIButton *)sender {
-    [self openPicker];
+    [self openControlPanel];
+}
+
++ (void)openControlPanel {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIApplication *app = [UIApplication sharedApplication];
+        UIWindow *keyWindow = nil;
+
+        for (UIScene *scene in app.connectedScenes) {
+            if (scene.activationState !=
+                UISceneActivationStateForegroundActive) {
+                continue;
+            }
+
+            if (![scene isKindOfClass:[UIWindowScene class]]) {
+                continue;
+            }
+
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                if (window.isKeyWindow &&
+                    !window.hidden &&
+                    window.alpha > 0) {
+                    keyWindow = window;
+                    break;
+                }
+            }
+
+            if (keyWindow) break;
+        }
+
+        if (!keyWindow) {
+            NSLog(@"[VCam] Control panel: no active key window");
+            return;
+        }
+
+        UIViewController *root = keyWindow.rootViewController;
+        UIViewController *top = VCamTopViewController(root);
+
+        if (!top || !top.view.window ||
+            top.isBeingPresented ||
+            top.isBeingDismissed ||
+            top.presentedViewController) {
+            NSLog(@"[VCam] Control panel presenter unavailable");
+            return;
+        }
+
+        MediaManager *manager = [MediaManager sharedManager];
+
+        NSString *status =
+            VCamEnabled ? @"VCam 已启用" : @"VCam 已禁用";
+
+        NSString *modeText = @"黑屏";
+
+        if (manager.mode == VCamModeVideo) {
+            modeText = @"视频";
+        } else if (manager.mode == VCamModePhoto) {
+            modeText = @"图片";
+        }
+
+        NSString *message =
+            [NSString stringWithFormat:
+                @"当前状态：%@\n当前画面模式：%@\n\n请选择画面来源。",
+                status, modeText];
+
+        UIAlertController *panel =
+            [UIAlertController alertControllerWithTitle:@"VCam 画面控制中心"
+                                                message:message
+                                         preferredStyle:UIAlertControllerStyleActionSheet];
+
+        // 1. 选择视频
+        [panel addAction:
+            [UIAlertAction actionWithTitle:@"选择视频（MP4）"
+                                     style:UIAlertActionStyleDefault
+                                   handler:^(__unused UIAlertAction *action) {
+
+            VCamEnabled = YES;
+            NSLog(@"[VCam] Video source selected");
+
+            [self openPicker];
+        }]];
+
+        // 2. 原摄像头
+        [panel addAction:
+            [UIAlertAction actionWithTitle:@"原摄像头（禁用 VCam）"
+                                     style:UIAlertActionStyleDefault
+                                   handler:^(__unused UIAlertAction *action) {
+
+            VCamEnabled = NO;
+
+            [manager stop];
+
+            NSLog(@"[VCam] Virtual camera disabled");
+
+            [self showMessage:
+                @"VCam 已禁用。\n\n当前代码已关闭 VCam 帧输出和本机视频播放。\n原摄像头恢复到 TikTok 的实际画面，还需要后续接入摄像头采集接口。"
+                       title:@"原摄像头模式"
+              fromController:top];
+        }]];
+
+        // 3. 黑屏
+        [panel addAction:
+            [UIAlertAction actionWithTitle:@"黑屏画面"
+                                     style:UIAlertActionStyleDefault
+                                   handler:^(__unused UIAlertAction *action) {
+
+            VCamEnabled = YES;
+
+            [manager stop];
+            manager.mode = VCamModeBlack;
+
+            NSLog(@"[VCam] Black screen mode selected");
+
+            [self showMessage:
+                @"已选择黑屏模式。\n\n当前已设置 VCam 画面状态；真正输出黑屏到 TikTok，还需要接入摄像头采集接口。"
+                       title:@"黑屏模式"
+              fromController:top];
+        }]];
+
+        // 4. 图片入口
+        [panel addAction:
+            [UIAlertAction actionWithTitle:@"静态图片（开发中）"
+                                     style:UIAlertActionStyleDefault
+                                   handler:^(__unused UIAlertAction *action) {
+
+            VCamEnabled = YES;
+
+            [self showMessage:
+                @"静态图片入口已预留。\n\n下一阶段将增加图片选择、图片解码和视频帧格式转换。"
+                       title:@"图片模式"
+              fromController:top];
+        }]];
+
+        // 5. 启用 VCam
+        [panel addAction:
+            [UIAlertAction actionWithTitle:@"启用 VCam"
+                                     style:UIAlertActionStyleDefault
+                                   handler:^(__unused UIAlertAction *action) {
+
+            VCamEnabled = YES;
+
+            NSLog(@"[VCam] Virtual camera enabled");
+
+            [self showMessage:
+                @"VCam 已启用。\n\n当前会保留已经选择的画面模式。实际替换 TikTok 摄像头输出需要后续完成采集接口接入。"
+                       title:@"VCam 已启用"
+              fromController:top];
+        }]];
+
+        [panel addAction:
+            [UIAlertAction actionWithTitle:@"关闭菜单"
+                                     style:UIAlertActionStyleCancel
+                                   handler:nil]];
+
+        // iPad 弹出菜单兼容
+        UIPopoverPresentationController *popover =
+            panel.popoverPresentationController;
+
+        if (popover) {
+            popover.sourceView = keyWindow;
+            popover.sourceRect =
+                CGRectMake(CGRectGetMidX(keyWindow.bounds),
+                           CGRectGetMidY(keyWindow.bounds),
+                           1, 1);
+        }
+
+        NSLog(@"[VCam] Presenting control panel");
+
+        [top presentViewController:panel
+                          animated:YES
+                        completion:nil];
+    });
 }
 
 + (void)openPicker {
@@ -86,41 +289,58 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
         UIWindow *keyWindow = nil;
 
         for (UIScene *scene in app.connectedScenes) {
-            if (scene.activationState != UISceneActivationStateForegroundActive) continue;
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            if (scene.activationState !=
+                UISceneActivationStateForegroundActive) {
+                continue;
+            }
+
+            if (![scene isKindOfClass:[UIWindowScene class]]) {
+                continue;
+            }
 
             for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-                if (window.isKeyWindow && !window.hidden && window.alpha > 0) {
+                if (window.isKeyWindow &&
+                    !window.hidden &&
+                    window.alpha > 0) {
                     keyWindow = window;
                     break;
                 }
             }
+
             if (keyWindow) break;
         }
 
         UIViewController *root = keyWindow.rootViewController;
+
         if (!root) {
             NSLog(@"[VCam] No active root view controller");
             return;
         }
 
-        UIView *floatingButton = [keyWindow viewWithTag:VCamButtonTag];
+        UIView *floatingButton =
+            [keyWindow viewWithTag:VCamButtonTag];
+
         floatingButton.hidden = YES;
 
         UIViewController *top = VCamTopViewController(root);
+
         if (!top || !top.view.window) {
             NSLog(@"[VCam] No visible presenter for video picker");
             floatingButton.hidden = NO;
             return;
         }
 
-        if (top.isBeingPresented || top.isBeingDismissed || top.presentedViewController) {
-            NSLog(@"[VCam] Presenter is busy: %@", NSStringFromClass([top class]));
+        if (top.isBeingPresented ||
+            top.isBeingDismissed ||
+            top.presentedViewController) {
+
+            NSLog(@"[VCam] Picker presenter is busy");
             floatingButton.hidden = NO;
             return;
         }
 
-        NSLog(@"[VCam] Presenting picker from %@", NSStringFromClass([top class]));
+        NSLog(@"[VCam] Presenting video picker");
+
         [MediaPicker presentFromViewController:top];
     });
 }
@@ -136,11 +356,13 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches
            withEvent:(UIEvent *)event {
+
     UITouch *touch = touches.anyObject;
 
     if (touch && self.superview) {
         CGPoint current = [touch locationInView:self.superview];
         CGPoint previous = [touch previousLocationInView:self.superview];
+
         CGPoint center = self.center;
 
         center.x += current.x - previous.x;
@@ -148,8 +370,12 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
 
         CGFloat halfW = CGRectGetWidth(self.bounds) / 2.0;
         CGFloat halfH = CGRectGetHeight(self.bounds) / 2.0;
-        CGFloat maxX = CGRectGetWidth(self.superview.bounds) - halfW;
-        CGFloat maxY = CGRectGetHeight(self.superview.bounds) - halfH;
+
+        CGFloat maxX =
+            CGRectGetWidth(self.superview.bounds) - halfW;
+
+        CGFloat maxY =
+            CGRectGetHeight(self.superview.bounds) - halfH;
 
         center.x = MAX(halfW, MIN(center.x, maxX));
         center.y = MAX(halfH, MIN(center.y, maxY));
@@ -162,6 +388,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
 
 - (void)didMoveToWindow {
     [super didMoveToWindow];
+
     VCamLogWindow(@"BUTTON didMoveToWindow", self.window);
 
     if (!self.window) {
@@ -173,7 +400,8 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
     [super didMoveToSuperview];
 
     NSLog(@"[VCam-DIAG] BUTTON superview=%@",
-          self.superview ? NSStringFromClass([self.superview class]) : @"nil");
+          self.superview ?
+          NSStringFromClass([self.superview class]) : @"nil");
 
     if (!self.superview) {
         VCamLogStack(@"BUTTON LOST SUPERVIEW");
@@ -183,6 +411,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
 - (void)removeFromSuperview {
     NSLog(@"[VCam-DIAG] BUTTON removeFromSuperview called");
     VCamLogStack(@"BUTTON REMOVE CALL");
+
     [super removeFromSuperview];
 }
 
@@ -191,6 +420,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
         NSLog(@"[VCam-DIAG] BUTTON hidden=YES");
         VCamLogStack(@"BUTTON HIDDEN");
     }
+
     [super setHidden:hidden];
 }
 
@@ -199,6 +429,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
         NSLog(@"[VCam-DIAG] BUTTON alpha=%.3f", alpha);
         VCamLogStack(@"BUTTON ALPHA ZERO");
     }
+
     [super setAlpha:alpha];
 }
 
@@ -240,12 +471,18 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
 
     for (UIScene *scene in app.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        if (scene.activationState != UISceneActivationStateForegroundActive) continue;
+
+        if (scene.activationState !=
+            UISceneActivationStateForegroundActive) {
+            continue;
+        }
 
         UIWindowScene *windowScene = (UIWindowScene *)scene;
 
         for (UIWindow *window in windowScene.windows) {
-            if (window.isKeyWindow && !window.hidden && window.alpha > 0) {
+            if (window.isKeyWindow &&
+                !window.hidden &&
+                window.alpha > 0) {
                 return window;
             }
         }
@@ -271,25 +508,31 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
 
     VCamLogWindow(@"INSTALL TARGET", targetWindow);
 
-    // Do not force the floating button above a presented controller such as PHPicker.
     if (VCamHasPresentedController(targetWindow.rootViewController)) {
-        UIView *activeButton = [targetWindow viewWithTag:VCamButtonTag];
+        UIView *activeButton =
+            [targetWindow viewWithTag:VCamButtonTag];
+
         activeButton.hidden = YES;
         return;
     }
 
-    UIView *existing = [targetWindow viewWithTag:VCamButtonTag];
+    UIView *existing =
+        [targetWindow viewWithTag:VCamButtonTag];
 
     if ([existing isKindOfClass:[VCamFloatingButton class]]) {
         self.button = (VCamFloatingButton *)existing;
         self.installedWindow = targetWindow;
     }
 
-    if (self.button && self.button.superview == targetWindow) {
+    if (self.button &&
+        self.button.superview == targetWindow) {
+
         self.button.hidden = NO;
         self.button.alpha = 1.0;
         self.button.layer.zPosition = 0.0;
+
         [targetWindow bringSubviewToFront:self.button];
+
         self.installedWindow = targetWindow;
         return;
     }
@@ -311,17 +554,22 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
     );
 
     button.backgroundColor =
-        [UIColor colorWithRed:0.10 green:0.45 blue:0.95 alpha:0.95];
+        [UIColor colorWithRed:0.10
+                        green:0.45
+                         blue:0.95
+                        alpha:0.95];
 
     button.layer.cornerRadius = 12.0;
     button.clipsToBounds = YES;
     button.layer.zPosition = 0.0;
 
     [button setTitle:@"VCam" forState:UIControlStateNormal];
+
     [button setTitleColor:UIColor.whiteColor
                  forState:UIControlStateNormal];
 
-    button.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
+    button.titleLabel.font =
+        [UIFont boldSystemFontOfSize:15.0];
 
     [button addTarget:[VCamEntry class]
                action:@selector(openPickerFromButton:)
@@ -334,6 +582,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
     self.installedWindow = targetWindow;
 
     NSLog(@"[VCam-DIAG] Button installed/recovered");
+
     VCamLogWindow(@"BUTTON INSTALLED IN", button.window);
 }
 
@@ -345,9 +594,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
         return;
     }
 
-    if (self.watchdogTimer) {
-        return;
-    }
+    if (self.watchdogTimer) return;
 
     __weak typeof(self) weakSelf = self;
 
@@ -355,6 +602,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
         [NSTimer scheduledTimerWithTimeInterval:1.0
                                         repeats:YES
                                           block:^(__unused NSTimer *timer) {
+
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
 
@@ -367,8 +615,6 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
 
         if (!target) return;
 
-        // A modal picker must stay above the floating button. Hide the button
-        // while any controller is presented; it will be restored after dismissal.
         if (VCamHasPresentedController(target.rootViewController)) {
             strongSelf.button.hidden = YES;
             return;
@@ -380,11 +626,13 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
             strongSelf.button.alpha <= 0.01) {
 
             NSLog(@"[VCam-DIAG] Watchdog detected missing button");
+
             [strongSelf installButton];
+
         } else {
-            // TikTok may add new views above the button after launch.
-            // Reassert the button's front position within the active key window.
+
             strongSelf.button.layer.zPosition = 0.0;
+
             [target bringSubviewToFront:strongSelf.button];
         }
     }];
@@ -398,7 +646,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
 
 %ctor {
     @autoreleasepool {
-        NSLog(@"[VCam-DIAG] Watchdog build loaded");
+        NSLog(@"[VCam] Control panel build loaded");
 
         dispatch_async(dispatch_get_main_queue(), ^{
             NSNotificationCenter *center =
@@ -416,6 +664,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
                                     object:nil
                                      queue:[NSOperationQueue mainQueue]
                                 usingBlock:^(NSNotification *notification) {
+
                     VCamLogWindow(notification.name,
                                   (UIWindow *)notification.object);
 
@@ -423,11 +672,14 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
                 }];
             }
 
-            [center addObserverForName:UIApplicationDidBecomeActiveNotification
+            [center addObserverForName:
+                UIApplicationDidBecomeActiveNotification
                                 object:nil
                                  queue:[NSOperationQueue mainQueue]
                             usingBlock:^(__unused NSNotification *notification) {
+
                 NSLog(@"[VCam-DIAG] Application became active");
+
                 [[VCamInstaller shared] installButton];
             }];
 
