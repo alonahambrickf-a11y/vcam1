@@ -5,6 +5,32 @@
 
 static NSInteger const VCamButtonTag = 20261214;
 
+#pragma mark - Window Diagnostics
+
+static void VCamLogWindow(NSString *event, UIWindow *window) {
+
+    if (!window) {
+        NSLog(@"[VCam-DIAG] %@ window=nil", event);
+        return;
+    }
+
+    NSLog(@"[VCam-DIAG] %@ window=%p class=%@ key=%d hidden=%d alpha=%.2f level=%.1f",
+          event,
+          window,
+          NSStringFromClass([window class]),
+          window.isKeyWindow,
+          window.hidden,
+          window.alpha,
+          window.windowLevel);
+}
+
+static void VCamLogStack(NSString *event) {
+
+    NSLog(@"[VCam-DIAG] %@ stack:\n%@",
+          event,
+          [NSThread.callStackSymbols componentsJoinedByString:@"\n"]);
+}
+
 #pragma mark - VCam Entry
 
 @interface VCamEntry : NSObject
@@ -38,8 +64,7 @@ static NSInteger const VCamButtonTag = 20261214;
                 continue;
             }
 
-            UIWindowScene *windowScene =
-                (UIWindowScene *)scene;
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
 
             for (UIWindow *window in windowScene.windows) {
 
@@ -52,13 +77,10 @@ static NSInteger const VCamButtonTag = 20261214;
                 }
             }
 
-            if (keyWindow) {
-                break;
-            }
+            if (keyWindow) break;
         }
 
-        UIViewController *root =
-            keyWindow.rootViewController;
+        UIViewController *root = keyWindow.rootViewController;
 
         if (!root) {
             NSLog(@"[VCam] No active root view controller");
@@ -69,12 +91,6 @@ static NSInteger const VCamButtonTag = 20261214;
 
         while (top.presentedViewController) {
             top = top.presentedViewController;
-        }
-
-        if (top.isBeingPresented ||
-            top.isBeingDismissed) {
-            NSLog(@"[VCam] View controller is transitioning");
-            return;
         }
 
         [MediaPicker presentFromViewController:top];
@@ -99,11 +115,8 @@ static NSInteger const VCamButtonTag = 20261214;
 
     if (touch && self.superview) {
 
-        CGPoint current =
-            [touch locationInView:self.superview];
-
-        CGPoint previous =
-            [touch previousLocationInView:self.superview];
+        CGPoint current = [touch locationInView:self.superview];
+        CGPoint previous = [touch previousLocationInView:self.superview];
 
         CGPoint center = self.center;
 
@@ -113,11 +126,8 @@ static NSInteger const VCamButtonTag = 20261214;
         CGFloat halfW = CGRectGetWidth(self.bounds) / 2.0;
         CGFloat halfH = CGRectGetHeight(self.bounds) / 2.0;
 
-        CGFloat maxX =
-            CGRectGetWidth(self.superview.bounds) - halfW;
-
-        CGFloat maxY =
-            CGRectGetHeight(self.superview.bounds) - halfH;
+        CGFloat maxX = CGRectGetWidth(self.superview.bounds) - halfW;
+        CGFloat maxY = CGRectGetHeight(self.superview.bounds) - halfH;
 
         center.x = MAX(halfW, MIN(center.x, maxX));
         center.y = MAX(halfH, MIN(center.y, maxY));
@@ -126,6 +136,62 @@ static NSInteger const VCamButtonTag = 20261214;
     }
 
     [super touchesMoved:touches withEvent:event];
+}
+
+- (void)didMoveToWindow {
+
+    [super didMoveToWindow];
+
+    VCamLogWindow(@"BUTTON didMoveToWindow", self.window);
+
+    if (!self.window) {
+        VCamLogStack(@"BUTTON LOST WINDOW");
+    }
+}
+
+- (void)didMoveToSuperview {
+
+    [super didMoveToSuperview];
+
+    NSLog(@"[VCam-DIAG] BUTTON superview=%@",
+          self.superview ? NSStringFromClass([self.superview class]) : @"nil");
+
+    if (!self.superview) {
+        VCamLogStack(@"BUTTON LOST SUPERVIEW");
+    }
+}
+
+- (void)removeFromSuperview {
+
+    NSLog(@"[VCam-DIAG] BUTTON removeFromSuperview called");
+
+    VCamLogStack(@"BUTTON REMOVE CALL");
+
+    [super removeFromSuperview];
+}
+
+- (void)setHidden:(BOOL)hidden {
+
+    if (hidden) {
+        NSLog(@"[VCam-DIAG] BUTTON hidden=YES");
+        VCamLogStack(@"BUTTON HIDDEN");
+    }
+
+    [super setHidden:hidden];
+}
+
+- (void)setAlpha:(CGFloat)alpha {
+
+    if (alpha <= 0.01) {
+        NSLog(@"[VCam-DIAG] BUTTON alpha=%.3f", alpha);
+        VCamLogStack(@"BUTTON ALPHA ZERO");
+    }
+
+    [super setAlpha:alpha];
+}
+
+- (void)dealloc {
+    NSLog(@"[VCam-DIAG] BUTTON DEALLOCATED");
 }
 
 @end
@@ -146,7 +212,7 @@ static NSInteger const VCamButtonTag = 20261214;
 
 + (instancetype)shared {
 
-    static VCamInstaller *instance = nil;
+    static VCamInstaller *instance;
     static dispatch_once_t onceToken;
 
     dispatch_once(&onceToken, ^{
@@ -158,29 +224,22 @@ static NSInteger const VCamButtonTag = 20261214;
 
 - (UIWindow *)activeKeyWindow {
 
-    UIApplication *app =
-        [UIApplication sharedApplication];
+    UIApplication *app = [UIApplication sharedApplication];
 
     for (UIScene *scene in app.connectedScenes) {
 
-        if (![scene isKindOfClass:[UIWindowScene class]]) {
-            continue;
-        }
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
 
         if (scene.activationState !=
-            UISceneActivationStateForegroundActive) {
-            continue;
-        }
+            UISceneActivationStateForegroundActive) continue;
 
-        UIWindowScene *windowScene =
-            (UIWindowScene *)scene;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
 
         for (UIWindow *window in windowScene.windows) {
 
             if (window.isKeyWindow &&
                 !window.hidden &&
                 window.alpha > 0.0) {
-
                 return window;
             }
         }
@@ -203,15 +262,15 @@ static NSInteger const VCamButtonTag = 20261214;
     UIWindow *targetWindow = [self activeKeyWindow];
 
     if (!targetWindow) {
-        NSLog(@"[VCam] No active window");
+        NSLog(@"[VCam-DIAG] No active key window");
         return;
     }
 
-    UIView *existing =
-        [targetWindow viewWithTag:VCamButtonTag];
+    VCamLogWindow(@"INSTALL TARGET", targetWindow);
 
-    if (existing &&
-        [existing isKindOfClass:[VCamFloatingButton class]]) {
+    UIView *existing = [targetWindow viewWithTag:VCamButtonTag];
+
+    if ([existing isKindOfClass:[VCamFloatingButton class]]) {
 
         self.button = (VCamFloatingButton *)existing;
         self.installedWindow = targetWindow;
@@ -245,16 +304,13 @@ static NSInteger const VCamButtonTag = 20261214;
     button.layer.cornerRadius = 12.0;
     button.clipsToBounds = YES;
 
-    [button setTitle:@"VCam"
-            forState:UIControlStateNormal];
+    [button setTitle:@"VCam" forState:UIControlStateNormal];
 
     [button setTitleColor:UIColor.whiteColor
                  forState:UIControlStateNormal];
 
-    button.titleLabel.font =
-        [UIFont boldSystemFontOfSize:15.0];
+    button.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
 
-    // 点击按钮：打开原有视频选择器
     [button addTarget:[VCamEntry class]
                action:@selector(openPickerFromButton:)
      forControlEvents:UIControlEventTouchUpInside];
@@ -264,7 +320,8 @@ static NSInteger const VCamButtonTag = 20261214;
     self.button = button;
     self.installedWindow = targetWindow;
 
-    NSLog(@"[VCam] Button installed with picker action");
+    NSLog(@"[VCam] Diagnostic button installed");
+    VCamLogWindow(@"BUTTON INSTALLED IN", button.window);
 }
 
 @end
@@ -272,17 +329,43 @@ static NSInteger const VCamButtonTag = 20261214;
 #pragma mark - Constructor
 
 %ctor {
+
     @autoreleasepool {
 
-        NSLog(@"[VCam] VCam loaded");
+        NSLog(@"[VCam-DIAG] Diagnostic build loaded");
 
         dispatch_async(dispatch_get_main_queue(), ^{
 
-            [[NSNotificationCenter defaultCenter]
-             addObserverForName:UIApplicationDidBecomeActiveNotification
-                         object:nil
-                          queue:[NSOperationQueue mainQueue]
-                     usingBlock:^(__unused NSNotification *notification) {
+            NSNotificationCenter *center =
+                [NSNotificationCenter defaultCenter];
+
+            NSArray *names = @[
+                UIWindowDidBecomeKeyNotification,
+                UIWindowDidResignKeyNotification,
+                UIWindowDidBecomeHiddenNotification,
+                UIWindowDidBecomeVisibleNotification
+            ];
+
+            for (NSNotificationName name in names) {
+
+                [center addObserverForName:name
+                                    object:nil
+                                     queue:[NSOperationQueue mainQueue]
+                                usingBlock:^(NSNotification *notification) {
+
+                    UIWindow *window =
+                        (UIWindow *)notification.object;
+
+                    VCamLogWindow(notification.name, window);
+                }];
+            }
+
+            [center addObserverForName:UIApplicationDidBecomeActiveNotification
+                                object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(__unused NSNotification *notification) {
+
+                NSLog(@"[VCam-DIAG] Application became active");
 
                 [[VCamInstaller shared] installButton];
             }];
