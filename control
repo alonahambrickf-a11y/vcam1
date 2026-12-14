@@ -1,10 +1,10 @@
 
 Package: com.alonahambrickf.vcam
 Name: VCam
-Version: 1.0.1
+Version: 1.0.2
 Architecture: iphoneos-arm64
-Description: VCam Safe Test Build
+Description: VCam Virtual Camera for Dopamine Rootless
 Maintainer: VCam
 Author: VCam
 Section: Tweaks
-Depends: firmware (>= 15.0)
+Depends: firmware (>= 15.0), ellekit
