@@ -34,6 +34,7 @@
         _isRunning = NO;
         _videoSize = CGSizeMake(1280, 720);
         _videoDuration = kCMTimeZero;
+
         _decodeQueue = dispatch_queue_create(
             "com.vcam.decode",
             DISPATCH_QUEUE_SERIAL
@@ -59,21 +60,47 @@
 #pragma mark - Media Loading
 
 - (void)loadMediaFromURL:(NSURL *)url {
+    [self loadMediaFromURL:url completion:nil];
+}
+
+- (void)loadMediaFromURL:(NSURL *)url
+              completion:(void (^)(BOOL success))completion {
+
     if (!url || !url.isFileURL) {
+        self.mode = VCamModeBlack;
+        self.isRunning = NO;
+
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO);
+            });
+        }
+
         return;
     }
 
     dispatch_async(self.decodeQueue, ^{
+
         [self cleanupReader];
 
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+        self.isRunning = NO;
+        self.mode = VCamModeBlack;
+
+        AVURLAsset *asset =
+            [AVURLAsset URLAssetWithURL:url options:nil];
 
         NSArray<AVAssetTrack *> *tracks =
             [asset tracksWithMediaType:AVMediaTypeVideo];
 
         if (tracks.count == 0) {
-            self.mode = VCamModeBlack;
-            self.isRunning = NO;
+            NSLog(@"[VCam] No video track found");
+
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO);
+                });
+            }
+
             return;
         }
 
@@ -88,8 +115,14 @@
         size.height = fabs(size.height);
 
         if (size.width <= 0 || size.height <= 0) {
-            self.mode = VCamModeBlack;
-            self.isRunning = NO;
+            NSLog(@"[VCam] Invalid video size");
+
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO);
+                });
+            }
+
             return;
         }
 
@@ -99,13 +132,34 @@
 
         [self resetReaders];
 
-        if (self.videoReader.status != AVAssetReaderStatusReading) {
+        if (!self.videoReader ||
+            self.videoReader.status != AVAssetReaderStatusReading) {
+
+            NSLog(@"[VCam] AVAssetReader failed to start");
+
             self.mode = VCamModeBlack;
             self.isRunning = NO;
+
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO);
+                });
+            }
+
             return;
         }
 
         self.mode = VCamModeVideo;
+
+        NSLog(@"[VCam] Video loaded successfully");
+        NSLog(@"[VCam] Video size: %.0f x %.0f",
+              size.width, size.height);
+
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(YES);
+            });
+        }
     });
 }
 
@@ -121,9 +175,11 @@
     NSError *error = nil;
 
     AVAssetReader *reader =
-        [[AVAssetReader alloc] initWithAsset:self.currentAsset error:&error];
+        [[AVAssetReader alloc] initWithAsset:self.currentAsset
+                                      error:&error];
 
     if (!reader || error) {
+        NSLog(@"[VCam] Reader creation failed: %@", error);
         return;
     }
 
@@ -131,6 +187,7 @@
         [self.currentAsset tracksWithMediaType:AVMediaTypeVideo];
 
     if (tracks.count == 0) {
+        NSLog(@"[VCam] No video tracks available");
         return;
     }
 
@@ -145,6 +202,7 @@
             outputSettings:settings];
 
     if (!output || ![reader canAddOutput:output]) {
+        NSLog(@"[VCam] Cannot add reader output");
         return;
     }
 
@@ -153,6 +211,7 @@
     [reader addOutput:output];
 
     if (![reader startReading]) {
+        NSLog(@"[VCam] Reader start failed: %@", reader.error);
         [reader cancelReading];
         return;
     }
@@ -179,7 +238,8 @@
 
         [self resetReaders];
 
-        if (self.videoReader.status == AVAssetReaderStatusReading) {
+        if (self.videoReader &&
+            self.videoReader.status == AVAssetReaderStatusReading) {
             sample = [self.videoOutput copyNextSampleBuffer];
         }
     }
@@ -237,8 +297,11 @@
         return NULL;
     }
 
-    void *yPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
-    void *uvPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
+    void *yPlane =
+        CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
+
+    void *uvPlane =
+        CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
 
     if (!yPlane || !uvPlane) {
         CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
@@ -307,11 +370,19 @@
 #pragma mark - Lifecycle
 
 - (void)start {
-    self.isRunning = YES;
+    if (self.mode == VCamModeVideo &&
+        self.videoReader.status == AVAssetReaderStatusReading) {
+        self.isRunning = YES;
+        NSLog(@"[VCam] Playback started");
+    } else {
+        NSLog(@"[VCam] Cannot start: video is not ready");
+    }
 }
 
 - (void)stop {
     self.isRunning = NO;
+    NSLog(@"[VCam] Playback stopped");
 }
 
 @end
+
