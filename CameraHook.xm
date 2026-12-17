@@ -6,6 +6,7 @@
 #import <CoreImage/CoreImage.h>
 #import <objc/runtime.h>
 #import <string.h>
+#import <stdint.h>
 
 #import "MediaManager.h"
 
@@ -24,17 +25,34 @@ static CVPixelBufferPoolRef VCamCameraPixelBufferPool = NULL;
 static NSLock *VCamCameraRenderLock = nil;
 static NSLock *VCamCameraPoolLock = nil;
 
-static float VCamVideoOpacity = 1.0f;
+// 以 uint32_t 保存 float 的位模式，供原子操作使用。
+// 1.0f = 0x3f800000
+static uint32_t VCamVideoOpacityBits = 0x3f800000;
 
 void VCamSetVideoOpacity(float opacity) {
     if (opacity < 0.0f) opacity = 0.0f;
     if (opacity > 1.0f) opacity = 1.0f;
 
-    __atomic_store_n(&VCamVideoOpacity, opacity, __ATOMIC_RELEASE);
+    uint32_t bits = 0;
+    memcpy(&bits, &opacity, sizeof(bits));
+
+    __atomic_store_n(
+        &VCamVideoOpacityBits,
+        bits,
+        __ATOMIC_RELEASE
+    );
 }
 
 float VCamGetVideoOpacity(void) {
-    return __atomic_load_n(&VCamVideoOpacity, __ATOMIC_ACQUIRE);
+    uint32_t bits = __atomic_load_n(
+        &VCamVideoOpacityBits,
+        __ATOMIC_ACQUIRE
+    );
+
+    float opacity = 1.0f;
+    memcpy(&opacity, &bits, sizeof(opacity));
+
+    return opacity;
 }
 
 static void VCamInitializeCameraRenderer(void) {
@@ -198,13 +216,17 @@ static CVPixelBufferRef VCamCreateCameraFrameCopy(
                 size_t destinationBytesPerRow =
                     CVPixelBufferGetBytesPerRowOfPlane(copyBuffer, plane);
 
-                size_t planeHeight =
+                size_t sourcePlaneHeight =
                     CVPixelBufferGetHeightOfPlane(source, plane);
+
+                size_t destinationPlaneHeight =
+                    CVPixelBufferGetHeightOfPlane(copyBuffer, plane);
 
                 if (!sourceAddress || !destinationAddress ||
                     sourceBytesPerRow == 0 ||
                     destinationBytesPerRow == 0 ||
-                    planeHeight == 0) {
+                    sourcePlaneHeight == 0 ||
+                    destinationPlaneHeight == 0) {
                     copied = NO;
                     break;
                 }
@@ -212,7 +234,10 @@ static CVPixelBufferRef VCamCreateCameraFrameCopy(
                 size_t bytesToCopy =
                     MIN(sourceBytesPerRow, destinationBytesPerRow);
 
-                for (size_t row = 0; row < planeHeight; row++) {
+                size_t rowsToCopy =
+                    MIN(sourcePlaneHeight, destinationPlaneHeight);
+
+                for (size_t row = 0; row < rowsToCopy; row++) {
                     memcpy(
                         (uint8_t *)destinationAddress +
                             row * destinationBytesPerRow,
@@ -224,7 +249,9 @@ static CVPixelBufferRef VCamCreateCameraFrameCopy(
             }
         }
 
-    } else {
+    } else if (!CVPixelBufferIsPlanar(source) &&
+               !CVPixelBufferIsPlanar(copyBuffer)) {
+
         void *sourceAddress = CVPixelBufferGetBaseAddress(source);
         void *destinationAddress =
             CVPixelBufferGetBaseAddress(copyBuffer);
@@ -236,6 +263,7 @@ static CVPixelBufferRef VCamCreateCameraFrameCopy(
             CVPixelBufferGetBytesPerRow(copyBuffer);
 
         size_t sourceHeight = CVPixelBufferGetHeight(source);
+        size_t destinationHeight = CVPixelBufferGetHeight(copyBuffer);
 
         if (!sourceAddress || !destinationAddress ||
             sourceBytesPerRow == 0 ||
@@ -245,7 +273,10 @@ static CVPixelBufferRef VCamCreateCameraFrameCopy(
             size_t bytesToCopy =
                 MIN(sourceBytesPerRow, destinationBytesPerRow);
 
-            for (size_t row = 0; row < sourceHeight; row++) {
+            size_t rowsToCopy =
+                MIN(sourceHeight, destinationHeight);
+
+            for (size_t row = 0; row < rowsToCopy; row++) {
                 memcpy(
                     (uint8_t *)destinationAddress +
                         row * destinationBytesPerRow,
@@ -255,6 +286,9 @@ static CVPixelBufferRef VCamCreateCameraFrameCopy(
                 );
             }
         }
+
+    } else {
+        copied = NO;
     }
 
     CVPixelBufferUnlockBaseAddress(copyBuffer, 0);
@@ -336,23 +370,32 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
     CVPixelBufferRef cameraCopy = NULL;
 
     @try {
-        // 先复制原始摄像头帧，避免 CIImage 从 destination 读取时
-        // 又同时向 destination 写入，产生读写别名问题。
-        cameraCopy = VCamCreateCameraFrameCopy(destination);
+        CIImage *cameraImage = nil;
 
-        if (!cameraCopy) {
-            NSLog(@"[VCam-CAMERA] Camera frame copy failed");
-            return NO;
+        // 只有透明度小于 100% 时才需要原摄像头画面作为底图。
+        // 100% 时直接渲染 MP4，避免额外复制摄像头帧。
+        if (opacity < 0.999f) {
+            cameraCopy = VCamCreateCameraFrameCopy(destination);
+
+            if (!cameraCopy) {
+                NSLog(@"[VCam-CAMERA] Camera frame copy failed");
+                return NO;
+            }
+
+            cameraImage =
+                [CIImage imageWithCVPixelBuffer:cameraCopy];
+
+            if (!cameraImage) {
+                NSLog(@"[VCam-CAMERA] Camera CIImage creation failed");
+                return NO;
+            }
         }
-
-        CIImage *cameraImage =
-            [CIImage imageWithCVPixelBuffer:cameraCopy];
 
         CIImage *videoImage =
             [CIImage imageWithCVPixelBuffer:source];
 
-        if (!cameraImage || !videoImage) {
-            NSLog(@"[VCam-CAMERA] CIImage creation failed");
+        if (!videoImage) {
+            NSLog(@"[VCam-CAMERA] Video CIImage creation failed");
             return NO;
         }
 
@@ -418,10 +461,24 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
         CIImage *outputImage = videoImage;
 
         if (opacity < 0.999f) {
-            // 中间透明度：MP4 作为上层，真实摄像头作为底层。
+            // 使用 CIColorMatrix 调整视频图层 Alpha。
+            // RGB 通道保持原样，Alpha 乘以 opacity。
             CIImage *overlay =
-                [videoImage imageByApplyingAlpha:opacity];
+                [videoImage imageByApplyingFilter:@"CIColorMatrix"
+                    withInputParameters:@{
+                        @"inputAVector":
+                            [CIVector vectorWithX:0.0
+                                                 Y:0.0
+                                                 Z:0.0
+                                                 W:opacity]
+                    }];
 
+            if (!overlay) {
+                NSLog(@"[VCam-CAMERA] Alpha filter creation failed");
+                return NO;
+            }
+
+            // MP4 作为上层，真实摄像头作为底层。
             outputImage =
                 [overlay imageByCompositingOverImage:cameraImage];
         }
