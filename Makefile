@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = VCam
 
-VCam_FILES = Tweak.xm MediaManager.m MediaPicker.m
+VCam_FILES = Tweak.xm MediaManager.m MediaPicker.m CameraHook.xm
 
 VCam_CFLAGS = -fobjc-arc
 VCam_INSTALL_PATH = /Library/MobileSubstrate/DynamicLibraries
