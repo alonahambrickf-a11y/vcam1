@@ -75,11 +75,13 @@
         );
 
         UIViewController *top = viewController;
+
         while (top.presentedViewController) {
             top = top.presentedViewController;
         }
 
-        NSLog(@"[VCam] Presenting video picker from %@", NSStringFromClass([top class]));
+        NSLog(@"[VCam] Presenting video picker from %@",
+              NSStringFromClass([top class]));
 
         [top presentViewController:controller
                            animated:YES
@@ -106,7 +108,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     NSItemProvider *provider = result.itemProvider;
 
     if (![provider hasItemConformingToTypeIdentifier:@"public.movie"]) {
-
         [MediaPicker showStatus:@"选择的文件不是视频"
              fromViewController:presenter];
         return;
@@ -119,7 +120,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
      ^(NSURL * _Nullable url, NSError * _Nullable error) {
 
         if (error || !url) {
-
             NSLog(@"[VCam] Video loading failed: %@", error);
 
             [MediaPicker showStatus:@"视频文件读取失败"
@@ -147,7 +147,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
                                  error:&copyError];
 
         if (!copied) {
-
             NSLog(@"[VCam] Video copy failed: %@", copyError);
 
             [MediaPicker showStatus:@"视频复制失败"
@@ -158,13 +157,16 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         NSLog(@"[VCam] Video copied: %@", destinationURL);
 
         MediaManager *manager = [MediaManager sharedManager];
+
+        // 停止之前的播放，再加载新视频
+        [manager stop];
+
         manager.loopPlayback = YES;
 
         [manager loadMediaFromURL:destinationURL
                        completion:^(BOOL success) {
 
             if (!success) {
-
                 NSLog(@"[VCam] Video initialization failed");
 
                 [MediaPicker showStatus:@"视频加载失败，请尝试其他视频"
@@ -172,10 +174,14 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
                 return;
             }
 
-            NSLog(@"[VCam] Video loaded successfully. Full-frame test skipped.");
+            // 启动视频解码，供 CameraHook 获取 MP4 帧
+            [manager start];
+
+            NSLog(@"[VCam] Video loaded. Decoder started. size=%@",
+                  NSStringFromCGSize(manager.videoSize));
 
             [MediaPicker showStatus:
-                @"视频加载成功！\n\n已跳过完整帧数测试。\n音频播放器已启动（如果素材包含音轨）。"
+                @"视频加载成功，已启动帧读取。\n\n请进入 TikTok 普通拍摄界面测试画面替换。"
                 fromViewController:presenter];
         }];
     }];
