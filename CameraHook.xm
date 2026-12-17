@@ -3,15 +3,192 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <CoreImage/CoreImage.h>
 #import <objc/runtime.h>
 
 #import "MediaManager.h"
 
 #pragma mark - Diagnostics
 
-static NSUInteger VCamCameraCallbackCount = 0;
-static NSUInteger VCamReplacementCount = 0;
-static BOOL VCamLoggedEmptyFrame = NO;
+static uint64_t VCamCameraCallbackCount = 0;
+static uint64_t VCamReplacementCount = 0;
+static OSType VCamLastUnsupportedFormat = 0;
+
+#pragma mark - Core Image
+
+static CIContext *VCamCameraCIContext = nil;
+static CGColorSpaceRef VCamCameraColorSpace = NULL;
+
+static void VCamInitializeCameraRenderer(void) {
+
+    static dispatch_once_t onceToken;
+
+    dispatch_once(&onceToken, ^{
+
+        VCamCameraCIContext =
+            [CIContext contextWithOptions:nil];
+
+        VCamCameraColorSpace =
+            CGColorSpaceCreateDeviceRGB();
+
+        NSLog(@"[VCam-CAMERA] Renderer initialized context=%d colorSpace=%d",
+              VCamCameraCIContext != nil,
+              VCamCameraColorSpace != NULL);
+    });
+}
+
+#pragma mark - Render MP4 Into Camera Pixel Buffer
+
+static BOOL VCamRenderVideoIntoCameraBuffer(
+    CVPixelBufferRef source,
+    CVPixelBufferRef destination
+) {
+
+    if (!source || !destination) {
+        return NO;
+    }
+
+    if (!VCamCameraCIContext || !VCamCameraColorSpace) {
+        VCamInitializeCameraRenderer();
+    }
+
+    if (!VCamCameraCIContext || !VCamCameraColorSpace) {
+        return NO;
+    }
+
+    size_t destinationWidth =
+        CVPixelBufferGetWidth(destination);
+
+    size_t destinationHeight =
+        CVPixelBufferGetHeight(destination);
+
+    OSType destinationFormat =
+        CVPixelBufferGetPixelFormatType(destination);
+
+    if (destinationWidth == 0 ||
+        destinationHeight == 0) {
+        return NO;
+    }
+
+    // 第一阶段只允许处理常见的 NV12 摄像头格式。
+    // 不支持的格式保持原始摄像头画面，不强行写入。
+    BOOL supportedFormat =
+        destinationFormat ==
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+        destinationFormat ==
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+
+    if (!supportedFormat ||
+        !CVPixelBufferIsPlanar(destination)) {
+
+        if (VCamLastUnsupportedFormat != destinationFormat) {
+
+            VCamLastUnsupportedFormat = destinationFormat;
+
+            NSLog(@"[VCam-CAMERA] Unsupported camera format=%u planar=%d",
+                  (unsigned int)destinationFormat,
+                  CVPixelBufferIsPlanar(destination));
+        }
+
+        return NO;
+    }
+
+    @try {
+
+        CIImage *videoImage =
+            [CIImage imageWithCVPixelBuffer:source];
+
+        if (!videoImage) {
+            NSLog(@"[VCam-CAMERA] Cannot create CIImage from MP4 frame");
+            return NO;
+        }
+
+        CGRect sourceExtent = videoImage.extent;
+
+        if (CGRectIsEmpty(sourceExtent) ||
+            CGRectGetWidth(sourceExtent) <= 0 ||
+            CGRectGetHeight(sourceExtent) <= 0) {
+
+            NSLog(@"[VCam-CAMERA] Invalid MP4 image extent");
+            return NO;
+        }
+
+        // 将源图像原点归一化到 (0, 0)。
+        videoImage =
+            [videoImage imageByApplyingTransform:
+                CGAffineTransformMakeTranslation(
+                    -CGRectGetMinX(sourceExtent),
+                    -CGRectGetMinY(sourceExtent)
+                )];
+
+        CGFloat sourceWidth =
+            CGRectGetWidth(sourceExtent);
+
+        CGFloat sourceHeight =
+            CGRectGetHeight(sourceExtent);
+
+        CGFloat targetWidth =
+            (CGFloat)destinationWidth;
+
+        CGFloat targetHeight =
+            (CGFloat)destinationHeight;
+
+        // 等比例缩放，采用 Aspect Fill。
+        // 保持视频比例，超出部分从中心裁剪。
+        CGFloat scaleX = targetWidth / sourceWidth;
+        CGFloat scaleY = targetHeight / sourceHeight;
+
+        CGFloat scale = MAX(scaleX, scaleY);
+
+        videoImage =
+            [videoImage imageByApplyingTransform:
+                CGAffineTransformMakeScale(scale, scale)];
+
+        CGFloat scaledWidth = sourceWidth * scale;
+        CGFloat scaledHeight = sourceHeight * scale;
+
+        CGRect cropRect = CGRectMake(
+            (scaledWidth - targetWidth) * 0.5,
+            (scaledHeight - targetHeight) * 0.5,
+            targetWidth,
+            targetHeight
+        );
+
+        videoImage =
+            [videoImage imageByCroppingToRect:cropRect];
+
+        // 将裁剪后的图像原点重新移动到 (0, 0)。
+        videoImage =
+            [videoImage imageByApplyingTransform:
+                CGAffineTransformMakeTranslation(
+                    -CGRectGetMinX(cropRect),
+                    -CGRectGetMinY(cropRect)
+                )];
+
+        CGRect targetRect = CGRectMake(
+            0,
+            0,
+            targetWidth,
+            targetHeight
+        );
+
+        // 直接将 MP4 图像渲染进 TikTok 原始摄像头 PixelBuffer。
+        // 不创建新的 CMSampleBuffer，不改变摄像头时间戳。
+        [VCamCameraCIContext render:videoImage
+                    toCVPixelBuffer:destination
+                             bounds:targetRect
+                         colorSpace:VCamCameraColorSpace];
+
+        return YES;
+
+    } @catch (NSException *exception) {
+
+        NSLog(@"[VCam-CAMERA] Render exception: %@",
+              exception.reason ?: exception.name);
+
+        return NO;
+    }
+}
 
 #pragma mark - Delegate Proxy
 
@@ -71,163 +248,131 @@ didOutputSampleBuffer:(CMSampleBufferRef)cameraSample
 
         if (!delegate ||
             ![delegate respondsToSelector:
-              @selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+                @selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
 
             return;
         }
 
-        VCamCameraCallbackCount++;
-
-        if (VCamCameraCallbackCount == 1 ||
-            VCamCameraCallbackCount % 300 == 0) {
-
-            CVPixelBufferRef cameraPixelBuffer =
-                CMSampleBufferGetImageBuffer(cameraSample);
-
-            OSType cameraFormat = cameraPixelBuffer
-                ? CVPixelBufferGetPixelFormatType(cameraPixelBuffer)
-                : 0;
-
-            size_t cameraWidth = cameraPixelBuffer
-                ? CVPixelBufferGetWidth(cameraPixelBuffer)
-                : 0;
-
-            size_t cameraHeight = cameraPixelBuffer
-                ? CVPixelBufferGetHeight(cameraPixelBuffer)
-                : 0;
-
-            NSLog(@"[VCam-CAMERA] Callback=%lu camera=%zux%zu format=%u",
-                  (unsigned long)VCamCameraCallbackCount,
-                  cameraWidth,
-                  cameraHeight,
-                  (unsigned int)cameraFormat);
-        }
-
-        MediaManager *manager = [MediaManager sharedManager];
-
         CMSampleBufferRef videoSample = NULL;
-        CMSampleBufferRef replacementSample = NULL;
 
-        CMSampleBufferRef deliverySample = cameraSample;
+        @try {
 
-        BOOL replacing =
-            manager.mode == VCamModeVideo &&
-            manager.isRunning;
+            uint64_t callbackCount =
+                __atomic_add_fetch(
+                    &VCamCameraCallbackCount,
+                    1,
+                    __ATOMIC_RELAXED
+                );
 
-        if (replacing) {
+            if (callbackCount == 1 ||
+                callbackCount % 300 == 0) {
 
-            videoSample = [manager nextVideoFrame];
+                CVPixelBufferRef cameraPixelBuffer =
+                    CMSampleBufferGetImageBuffer(cameraSample);
 
-            if (videoSample) {
+                size_t cameraWidth = cameraPixelBuffer
+                    ? CVPixelBufferGetWidth(cameraPixelBuffer)
+                    : 0;
 
-                CVPixelBufferRef videoPixelBuffer =
-                    CMSampleBufferGetImageBuffer(videoSample);
+                size_t cameraHeight = cameraPixelBuffer
+                    ? CVPixelBufferGetHeight(cameraPixelBuffer)
+                    : 0;
 
-                if (videoPixelBuffer) {
+                OSType cameraFormat = cameraPixelBuffer
+                    ? CVPixelBufferGetPixelFormatType(cameraPixelBuffer)
+                    : 0;
 
-                    size_t videoWidth =
-                        CVPixelBufferGetWidth(videoPixelBuffer);
+                NSLog(@"[VCam-CAMERA] Callback=%llu camera=%zux%zu format=%u",
+                      (unsigned long long)callbackCount,
+                      cameraWidth,
+                      cameraHeight,
+                      (unsigned int)cameraFormat);
+            }
 
-                    size_t videoHeight =
-                        CVPixelBufferGetHeight(videoPixelBuffer);
+            MediaManager *manager =
+                [MediaManager sharedManager];
 
-                    OSType videoFormat =
-                        CVPixelBufferGetPixelFormatType(videoPixelBuffer);
+            BOOL replacing =
+                manager.mode == VCamModeVideo &&
+                manager.isRunning;
 
-                    CMSampleTimingInfo timing;
-                    OSStatus timingStatus = noErr;
+            if (replacing) {
 
-                    // 优先使用 TikTok 当前摄像头帧的时间戳。
-                    timingStatus =
-                        CMSampleBufferGetSampleTimingInfo(
-                            cameraSample,
-                            0,
-                            &timing
-                        );
+                videoSample = [manager nextVideoFrame];
 
-                    // 如果摄像头帧时间信息不可用，
-                    // 尝试使用 MP4 帧自身的时间信息。
-                    if (timingStatus != noErr) {
+                if (videoSample) {
 
-                        timingStatus =
-                            CMSampleBufferGetSampleTimingInfo(
-                                videoSample,
-                                0,
-                                &timing
+                    CVPixelBufferRef source =
+                        CMSampleBufferGetImageBuffer(videoSample);
+
+                    CVPixelBufferRef destination =
+                        CMSampleBufferGetImageBuffer(cameraSample);
+
+                    if (source && destination) {
+
+                        BOOL rendered =
+                            VCamRenderVideoIntoCameraBuffer(
+                                source,
+                                destination
                             );
 
-                        if (timingStatus != noErr) {
-                            NSLog(@"[VCam-CAMERA] Cannot obtain sample timing: %d",
-                                  (int)timingStatus);
-                        }
-                    }
+                        if (rendered) {
 
-                    if (timingStatus == noErr) {
+                            uint64_t replacementCount =
+                                __atomic_add_fetch(
+                                    &VCamReplacementCount,
+                                    1,
+                                    __ATOMIC_RELAXED
+                                );
 
-                        OSStatus copyStatus =
-                            CMSampleBufferCreateCopyWithNewTiming(
-                                kCFAllocatorDefault,
-                                videoSample,
-                                1,
-                                &timing,
-                                &replacementSample
-                            );
+                            if (replacementCount == 1 ||
+                                replacementCount % 120 == 0) {
 
-                        if (copyStatus == noErr &&
-                            replacementSample) {
-
-                            deliverySample = replacementSample;
-
-                            VCamReplacementCount++;
-
-                            if (VCamReplacementCount == 1 ||
-                                VCamReplacementCount % 120 == 0) {
-
-                                NSLog(@"[VCam-CAMERA] REPLACED frame=%lu size=%zux%zu format=%u",
-                                      (unsigned long)VCamReplacementCount,
-                                      videoWidth,
-                                      videoHeight,
-                                      (unsigned int)videoFormat);
+                                NSLog(@"[VCam-CAMERA] IN_PLACE_OK count=%llu source=%zux%zu destination=%zux%zu format=%u",
+                                      (unsigned long long)replacementCount,
+                                      CVPixelBufferGetWidth(source),
+                                      CVPixelBufferGetHeight(source),
+                                      CVPixelBufferGetWidth(destination),
+                                      CVPixelBufferGetHeight(destination),
+                                      (unsigned int)
+                                          CVPixelBufferGetPixelFormatType(destination));
                             }
-
-                            VCamLoggedEmptyFrame = NO;
 
                         } else {
 
-                            NSLog(@"[VCam-CAMERA] CreateCopyWithNewTiming failed: %d",
-                                  (int)copyStatus);
+                            NSLog(@"[VCam-CAMERA] In-place rendering failed; original sample retained");
                         }
+
+                    } else {
+
+                        NSLog(@"[VCam-CAMERA] Missing source or destination PixelBuffer");
                     }
 
                 } else {
 
-                    NSLog(@"[VCam-CAMERA] MP4 sample has no image buffer");
-                }
+                    // 当前 MP4 帧暂时不可用时，保留原始摄像头帧。
+                    static BOOL loggedEmptyFrame = NO;
 
-            } else {
+                    if (!loggedEmptyFrame) {
 
-                if (!VCamLoggedEmptyFrame) {
+                        NSLog(@"[VCam-CAMERA] No MP4 frame available");
 
-                    NSLog(@"[VCam-CAMERA] No MP4 frame available; using camera frame");
-
-                    VCamLoggedEmptyFrame = YES;
+                        loggedEmptyFrame = YES;
+                    }
                 }
             }
-        }
 
-        // 将替换帧或原始摄像头帧交给 TikTok 原始 Delegate。
-        [delegate captureOutput:output
-          didOutputSampleBuffer:deliverySample
-                 fromConnection:connection];
+            // 始终把 TikTok 原始摄像头 SampleBuffer 交给原始 Delegate。
+            // 只修改其图像缓冲区，不替换 SampleBuffer。
+            [delegate captureOutput:output
+                didOutputSampleBuffer:cameraSample
+                       fromConnection:connection];
 
-        // 释放我们创建的替换 SampleBuffer。
-        if (replacementSample) {
-            CFRelease(replacementSample);
-        }
+        } @finally {
 
-        // nextVideoFrame 返回的是 retained 对象。
-        if (videoSample) {
-            CFRelease(videoSample);
+            if (videoSample) {
+                CFRelease(videoSample);
+            }
         }
     }
 }
@@ -261,7 +406,7 @@ static const void *VCamProxyAssociationKey =
     }
 
     if ([delegate isKindOfClass:
-         [VCamCaptureDelegateProxy class]]) {
+            [VCamCaptureDelegateProxy class]]) {
 
         %orig(delegate, queue);
         return;
@@ -271,7 +416,6 @@ static const void *VCamProxyAssociationKey =
         [[VCamCaptureDelegateProxy alloc]
             initWithDelegate:delegate];
 
-    // 由 AVCaptureVideoDataOutput 持有代理对象。
     objc_setAssociatedObject(
         self,
         VCamProxyAssociationKey,
@@ -310,6 +454,8 @@ static const void *VCamProxyAssociationKey =
 
     @autoreleasepool {
 
-        NSLog(@"[VCam-CAMERA] Frame replacement module loaded");
+        VCamInitializeCameraRenderer();
+
+        NSLog(@"[VCam-CAMERA] In-place frame replacement module loaded");
     }
 }
