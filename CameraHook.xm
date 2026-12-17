@@ -5,6 +5,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <CoreImage/CoreImage.h>
 #import <objc/runtime.h>
+#import <string.h>
 
 #import "MediaManager.h"
 
@@ -14,22 +15,36 @@ static uint64_t VCamCameraCallbackCount = 0;
 static uint64_t VCamReplacementCount = 0;
 static OSType VCamLastUnsupportedFormat = 0;
 
-#pragma mark - Core Image
+#pragma mark - Renderer State
 
 static CIContext *VCamCameraCIContext = nil;
 static CGColorSpaceRef VCamCameraColorSpace = NULL;
+static CVPixelBufferPoolRef VCamCameraPixelBufferPool = NULL;
+
+static NSLock *VCamCameraRenderLock = nil;
+static NSLock *VCamCameraPoolLock = nil;
+
+static float VCamVideoOpacity = 1.0f;
+
+void VCamSetVideoOpacity(float opacity) {
+    if (opacity < 0.0f) opacity = 0.0f;
+    if (opacity > 1.0f) opacity = 1.0f;
+
+    __atomic_store_n(&VCamVideoOpacity, opacity, __ATOMIC_RELEASE);
+}
+
+float VCamGetVideoOpacity(void) {
+    return __atomic_load_n(&VCamVideoOpacity, __ATOMIC_ACQUIRE);
+}
 
 static void VCamInitializeCameraRenderer(void) {
-
     static dispatch_once_t onceToken;
 
     dispatch_once(&onceToken, ^{
-
-        VCamCameraCIContext =
-            [CIContext contextWithOptions:nil];
-
-        VCamCameraColorSpace =
-            CGColorSpaceCreateDeviceRGB();
+        VCamCameraCIContext = [CIContext contextWithOptions:nil];
+        VCamCameraColorSpace = CGColorSpaceCreateDeviceRGB();
+        VCamCameraRenderLock = [[NSLock alloc] init];
+        VCamCameraPoolLock = [[NSLock alloc] init];
 
         NSLog(@"[VCam-CAMERA] Renderer initialized context=%d colorSpace=%d",
               VCamCameraCIContext != nil,
@@ -37,23 +52,250 @@ static void VCamInitializeCameraRenderer(void) {
     });
 }
 
-#pragma mark - Render MP4 Into Camera Pixel Buffer
+#pragma mark - Pixel Buffer Pool
+
+static CVPixelBufferPoolRef VCamGetCameraPixelBufferPool(
+    size_t width,
+    size_t height,
+    OSType pixelFormat
+) {
+    [VCamCameraPoolLock lock];
+
+    BOOL needsNewPool = NO;
+
+    if (!VCamCameraPixelBufferPool) {
+        needsNewPool = YES;
+    } else {
+        NSDictionary *attributes =
+            (__bridge NSDictionary *)
+            CVPixelBufferPoolGetPixelBufferAttributes(
+                VCamCameraPixelBufferPool
+            );
+
+        NSNumber *oldWidth = attributes[(id)kCVPixelBufferWidthKey];
+        NSNumber *oldHeight = attributes[(id)kCVPixelBufferHeightKey];
+        NSNumber *oldFormat =
+            attributes[(id)kCVPixelBufferPixelFormatTypeKey];
+
+        if (oldWidth.unsignedLongValue != width ||
+            oldHeight.unsignedLongValue != height ||
+            oldFormat.unsignedIntValue != pixelFormat) {
+            needsNewPool = YES;
+        }
+    }
+
+    if (needsNewPool) {
+        if (VCamCameraPixelBufferPool) {
+            CFRelease(VCamCameraPixelBufferPool);
+            VCamCameraPixelBufferPool = NULL;
+        }
+
+        NSDictionary *pixelBufferAttributes = @{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(pixelFormat),
+            (id)kCVPixelBufferWidthKey: @(width),
+            (id)kCVPixelBufferHeightKey: @(height),
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (id)kCVPixelBufferMetalCompatibilityKey: @YES
+        };
+
+        NSDictionary *poolAttributes = @{
+            (id)kCVPixelBufferPoolMinimumBufferCountKey: @3
+        };
+
+        CVReturn result = CVPixelBufferPoolCreate(
+            kCFAllocatorDefault,
+            (__bridge CFDictionaryRef)poolAttributes,
+            (__bridge CFDictionaryRef)pixelBufferAttributes,
+            &VCamCameraPixelBufferPool
+        );
+
+        if (result != kCVReturnSuccess) {
+            NSLog(@"[VCam-CAMERA] PixelBufferPool create failed=%d",
+                  (int)result);
+            VCamCameraPixelBufferPool = NULL;
+        } else {
+            NSLog(@"[VCam-CAMERA] PixelBufferPool created %zux%zu format=%u",
+                  width, height, (unsigned int)pixelFormat);
+        }
+    }
+
+    CVPixelBufferPoolRef pool = VCamCameraPixelBufferPool;
+
+    [VCamCameraPoolLock unlock];
+
+    return pool;
+}
+
+static CVPixelBufferRef VCamCreateCameraFrameCopy(
+    CVPixelBufferRef source
+) {
+    if (!source) return NULL;
+
+    size_t width = CVPixelBufferGetWidth(source);
+    size_t height = CVPixelBufferGetHeight(source);
+    OSType format = CVPixelBufferGetPixelFormatType(source);
+
+    CVPixelBufferPoolRef pool =
+        VCamGetCameraPixelBufferPool(width, height, format);
+
+    if (!pool) return NULL;
+
+    CVPixelBufferRef copyBuffer = NULL;
+
+    CVReturn createResult =
+        CVPixelBufferPoolCreatePixelBuffer(
+            kCFAllocatorDefault,
+            pool,
+            &copyBuffer
+        );
+
+    if (createResult != kCVReturnSuccess || !copyBuffer) {
+        NSLog(@"[VCam-CAMERA] Pool allocation failed=%d",
+              (int)createResult);
+        return NULL;
+    }
+
+    CVReturn sourceLock =
+        CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+
+    if (sourceLock != kCVReturnSuccess) {
+        CFRelease(copyBuffer);
+        return NULL;
+    }
+
+    CVReturn destinationLock =
+        CVPixelBufferLockBaseAddress(copyBuffer, 0);
+
+    if (destinationLock != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(
+            source,
+            kCVPixelBufferLock_ReadOnly
+        );
+        CFRelease(copyBuffer);
+        return NULL;
+    }
+
+    BOOL copied = YES;
+
+    if (CVPixelBufferIsPlanar(source) &&
+        CVPixelBufferIsPlanar(copyBuffer)) {
+
+        size_t planeCount = CVPixelBufferGetPlaneCount(source);
+
+        if (planeCount != CVPixelBufferGetPlaneCount(copyBuffer)) {
+            copied = NO;
+        } else {
+            for (size_t plane = 0; plane < planeCount; plane++) {
+                void *sourceAddress =
+                    CVPixelBufferGetBaseAddressOfPlane(source, plane);
+
+                void *destinationAddress =
+                    CVPixelBufferGetBaseAddressOfPlane(copyBuffer, plane);
+
+                size_t sourceBytesPerRow =
+                    CVPixelBufferGetBytesPerRowOfPlane(source, plane);
+
+                size_t destinationBytesPerRow =
+                    CVPixelBufferGetBytesPerRowOfPlane(copyBuffer, plane);
+
+                size_t planeHeight =
+                    CVPixelBufferGetHeightOfPlane(source, plane);
+
+                if (!sourceAddress || !destinationAddress ||
+                    sourceBytesPerRow == 0 ||
+                    destinationBytesPerRow == 0 ||
+                    planeHeight == 0) {
+                    copied = NO;
+                    break;
+                }
+
+                size_t bytesToCopy =
+                    MIN(sourceBytesPerRow, destinationBytesPerRow);
+
+                for (size_t row = 0; row < planeHeight; row++) {
+                    memcpy(
+                        (uint8_t *)destinationAddress +
+                            row * destinationBytesPerRow,
+                        (uint8_t *)sourceAddress +
+                            row * sourceBytesPerRow,
+                        bytesToCopy
+                    );
+                }
+            }
+        }
+
+    } else {
+        void *sourceAddress = CVPixelBufferGetBaseAddress(source);
+        void *destinationAddress =
+            CVPixelBufferGetBaseAddress(copyBuffer);
+
+        size_t sourceBytesPerRow =
+            CVPixelBufferGetBytesPerRow(source);
+
+        size_t destinationBytesPerRow =
+            CVPixelBufferGetBytesPerRow(copyBuffer);
+
+        size_t sourceHeight = CVPixelBufferGetHeight(source);
+
+        if (!sourceAddress || !destinationAddress ||
+            sourceBytesPerRow == 0 ||
+            destinationBytesPerRow == 0) {
+            copied = NO;
+        } else {
+            size_t bytesToCopy =
+                MIN(sourceBytesPerRow, destinationBytesPerRow);
+
+            for (size_t row = 0; row < sourceHeight; row++) {
+                memcpy(
+                    (uint8_t *)destinationAddress +
+                        row * destinationBytesPerRow,
+                    (uint8_t *)sourceAddress +
+                        row * sourceBytesPerRow,
+                    bytesToCopy
+                );
+            }
+        }
+    }
+
+    CVPixelBufferUnlockBaseAddress(copyBuffer, 0);
+    CVPixelBufferUnlockBaseAddress(
+        source,
+        kCVPixelBufferLock_ReadOnly
+    );
+
+    if (!copied) {
+        CFRelease(copyBuffer);
+        return NULL;
+    }
+
+    return copyBuffer;
+}
+
+#pragma mark - Render MP4 Over Original Camera Frame
 
 static BOOL VCamRenderVideoIntoCameraBuffer(
     CVPixelBufferRef source,
     CVPixelBufferRef destination
 ) {
+    if (!source || !destination) return NO;
 
-    if (!source || !destination) {
-        return NO;
-    }
-
-    if (!VCamCameraCIContext || !VCamCameraColorSpace) {
+    if (!VCamCameraCIContext ||
+        !VCamCameraColorSpace ||
+        !VCamCameraRenderLock) {
         VCamInitializeCameraRenderer();
     }
 
-    if (!VCamCameraCIContext || !VCamCameraColorSpace) {
+    if (!VCamCameraCIContext ||
+        !VCamCameraColorSpace ||
+        !VCamCameraRenderLock) {
         return NO;
+    }
+
+    float opacity = VCamGetVideoOpacity();
+
+    if (opacity <= 0.001f) {
+        // 0%：不修改摄像头缓冲区，保留原始摄像头画面。
+        return YES;
     }
 
     size_t destinationWidth =
@@ -65,13 +307,10 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
     OSType destinationFormat =
         CVPixelBufferGetPixelFormatType(destination);
 
-    if (destinationWidth == 0 ||
-        destinationHeight == 0) {
+    if (destinationWidth == 0 || destinationHeight == 0) {
         return NO;
     }
 
-    // 第一阶段只允许处理常见的 NV12 摄像头格式。
-    // 不支持的格式保持原始摄像头画面，不强行写入。
     BOOL supportedFormat =
         destinationFormat ==
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
@@ -82,7 +321,6 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
         !CVPixelBufferIsPlanar(destination)) {
 
         if (VCamLastUnsupportedFormat != destinationFormat) {
-
             VCamLastUnsupportedFormat = destinationFormat;
 
             NSLog(@"[VCam-CAMERA] Unsupported camera format=%u planar=%d",
@@ -93,13 +331,28 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
         return NO;
     }
 
+    [VCamCameraRenderLock lock];
+
+    CVPixelBufferRef cameraCopy = NULL;
+
     @try {
+        // 先复制原始摄像头帧，避免 CIImage 从 destination 读取时
+        // 又同时向 destination 写入，产生读写别名问题。
+        cameraCopy = VCamCreateCameraFrameCopy(destination);
+
+        if (!cameraCopy) {
+            NSLog(@"[VCam-CAMERA] Camera frame copy failed");
+            return NO;
+        }
+
+        CIImage *cameraImage =
+            [CIImage imageWithCVPixelBuffer:cameraCopy];
 
         CIImage *videoImage =
             [CIImage imageWithCVPixelBuffer:source];
 
-        if (!videoImage) {
-            NSLog(@"[VCam-CAMERA] Cannot create CIImage from MP4 frame");
+        if (!cameraImage || !videoImage) {
+            NSLog(@"[VCam-CAMERA] CIImage creation failed");
             return NO;
         }
 
@@ -108,12 +361,11 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
         if (CGRectIsEmpty(sourceExtent) ||
             CGRectGetWidth(sourceExtent) <= 0 ||
             CGRectGetHeight(sourceExtent) <= 0) {
-
             NSLog(@"[VCam-CAMERA] Invalid MP4 image extent");
             return NO;
         }
 
-        // 将源图像原点归一化到 (0, 0)。
+        // 将视频源图像原点归一化到 (0, 0)。
         videoImage =
             [videoImage imageByApplyingTransform:
                 CGAffineTransformMakeTranslation(
@@ -121,23 +373,15 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
                     -CGRectGetMinY(sourceExtent)
                 )];
 
-        CGFloat sourceWidth =
-            CGRectGetWidth(sourceExtent);
+        CGFloat sourceWidth = CGRectGetWidth(sourceExtent);
+        CGFloat sourceHeight = CGRectGetHeight(sourceExtent);
 
-        CGFloat sourceHeight =
-            CGRectGetHeight(sourceExtent);
+        CGFloat targetWidth = (CGFloat)destinationWidth;
+        CGFloat targetHeight = (CGFloat)destinationHeight;
 
-        CGFloat targetWidth =
-            (CGFloat)destinationWidth;
-
-        CGFloat targetHeight =
-            (CGFloat)destinationHeight;
-
-        // 等比例缩放，采用 Aspect Fill。
-        // 保持视频比例，超出部分从中心裁剪。
+        // Aspect Fill：保持比例，中心裁剪。
         CGFloat scaleX = targetWidth / sourceWidth;
         CGFloat scaleY = targetHeight / sourceHeight;
-
         CGFloat scale = MAX(scaleX, scaleY);
 
         videoImage =
@@ -157,7 +401,6 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
         videoImage =
             [videoImage imageByCroppingToRect:cropRect];
 
-        // 将裁剪后的图像原点重新移动到 (0, 0)。
         videoImage =
             [videoImage imageByApplyingTransform:
                 CGAffineTransformMakeTranslation(
@@ -172,9 +415,18 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
             targetHeight
         );
 
-        // 直接将 MP4 图像渲染进 TikTok 原始摄像头 PixelBuffer。
-        // 不创建新的 CMSampleBuffer，不改变摄像头时间戳。
-        [VCamCameraCIContext render:videoImage
+        CIImage *outputImage = videoImage;
+
+        if (opacity < 0.999f) {
+            // 中间透明度：MP4 作为上层，真实摄像头作为底层。
+            CIImage *overlay =
+                [videoImage imageByApplyingAlpha:opacity];
+
+            outputImage =
+                [overlay imageByCompositingOverImage:cameraImage];
+        }
+
+        [VCamCameraCIContext render:outputImage
                     toCVPixelBuffer:destination
                              bounds:targetRect
                          colorSpace:VCamCameraColorSpace];
@@ -182,11 +434,17 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
         return YES;
 
     } @catch (NSException *exception) {
-
         NSLog(@"[VCam-CAMERA] Render exception: %@",
               exception.reason ?: exception.name);
-
         return NO;
+
+    } @finally {
+        if (cameraCopy) {
+            CFRelease(cameraCopy);
+            cameraCopy = NULL;
+        }
+
+        [VCamCameraRenderLock unlock];
     }
 }
 
@@ -204,7 +462,6 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
 @implementation VCamCaptureDelegateProxy
 
 - (instancetype)initWithDelegate:(id)delegate {
-
     self = [super init];
 
     if (self) {
@@ -215,7 +472,6 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
 }
 
 - (BOOL)respondsToSelector:(SEL)selector {
-
     if ([super respondsToSelector:selector]) {
         return YES;
     }
@@ -224,12 +480,10 @@ static BOOL VCamRenderVideoIntoCameraBuffer(
 }
 
 - (id)forwardingTargetForSelector:(SEL)selector {
-
     id delegate = self.originalDelegate;
 
     if (delegate &&
         [delegate respondsToSelector:selector]) {
-
         return delegate;
     }
 
@@ -243,20 +497,17 @@ didOutputSampleBuffer:(CMSampleBufferRef)cameraSample
        fromConnection:(AVCaptureConnection *)connection {
 
     @autoreleasepool {
-
         id delegate = self.originalDelegate;
 
         if (!delegate ||
             ![delegate respondsToSelector:
                 @selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
-
             return;
         }
 
         CMSampleBufferRef videoSample = NULL;
 
         @try {
-
             uint64_t callbackCount =
                 __atomic_add_fetch(
                     &VCamCameraCallbackCount,
@@ -271,16 +522,13 @@ didOutputSampleBuffer:(CMSampleBufferRef)cameraSample
                     CMSampleBufferGetImageBuffer(cameraSample);
 
                 size_t cameraWidth = cameraPixelBuffer
-                    ? CVPixelBufferGetWidth(cameraPixelBuffer)
-                    : 0;
+                    ? CVPixelBufferGetWidth(cameraPixelBuffer) : 0;
 
                 size_t cameraHeight = cameraPixelBuffer
-                    ? CVPixelBufferGetHeight(cameraPixelBuffer)
-                    : 0;
+                    ? CVPixelBufferGetHeight(cameraPixelBuffer) : 0;
 
                 OSType cameraFormat = cameraPixelBuffer
-                    ? CVPixelBufferGetPixelFormatType(cameraPixelBuffer)
-                    : 0;
+                    ? CVPixelBufferGetPixelFormatType(cameraPixelBuffer) : 0;
 
                 NSLog(@"[VCam-CAMERA] Callback=%llu camera=%zux%zu format=%u",
                       (unsigned long long)callbackCount,
@@ -297,11 +545,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)cameraSample
                 manager.isRunning;
 
             if (replacing) {
-
                 videoSample = [manager nextVideoFrame];
 
                 if (videoSample) {
-
                     CVPixelBufferRef source =
                         CMSampleBufferGetImageBuffer(videoSample);
 
@@ -309,7 +555,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)cameraSample
                         CMSampleBufferGetImageBuffer(cameraSample);
 
                     if (source && destination) {
-
                         BOOL rendered =
                             VCamRenderVideoIntoCameraBuffer(
                                 source,
@@ -317,7 +562,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)cameraSample
                             );
 
                         if (rendered) {
-
                             uint64_t replacementCount =
                                 __atomic_add_fetch(
                                     &VCamReplacementCount,
@@ -327,9 +571,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)cameraSample
 
                             if (replacementCount == 1 ||
                                 replacementCount % 120 == 0) {
-
-                                NSLog(@"[VCam-CAMERA] IN_PLACE_OK count=%llu source=%zux%zu destination=%zux%zu format=%u",
+                                NSLog(@"[VCam-CAMERA] IN_PLACE_OK count=%llu opacity=%.2f source=%zux%zu destination=%zux%zu format=%u",
                                       (unsigned long long)replacementCount,
+                                      VCamGetVideoOpacity(),
                                       CVPixelBufferGetWidth(source),
                                       CVPixelBufferGetHeight(source),
                                       CVPixelBufferGetWidth(destination),
@@ -337,41 +581,31 @@ didOutputSampleBuffer:(CMSampleBufferRef)cameraSample
                                       (unsigned int)
                                           CVPixelBufferGetPixelFormatType(destination));
                             }
-
                         } else {
-
-                            NSLog(@"[VCam-CAMERA] In-place rendering failed; original sample retained");
+                            NSLog(@"[VCam-CAMERA] Rendering failed; original sample retained");
                         }
-
                     } else {
-
                         NSLog(@"[VCam-CAMERA] Missing source or destination PixelBuffer");
                     }
-
                 } else {
-
-                    // 当前 MP4 帧暂时不可用时，保留原始摄像头帧。
                     static BOOL loggedEmptyFrame = NO;
 
                     if (!loggedEmptyFrame) {
-
                         NSLog(@"[VCam-CAMERA] No MP4 frame available");
-
                         loggedEmptyFrame = YES;
                     }
                 }
             }
 
-            // 始终把 TikTok 原始摄像头 SampleBuffer 交给原始 Delegate。
-            // 只修改其图像缓冲区，不替换 SampleBuffer。
+            // 始终将原始摄像头 SampleBuffer 交给 TikTok 原 Delegate。
             [delegate captureOutput:output
                 didOutputSampleBuffer:cameraSample
                        fromConnection:connection];
 
         } @finally {
-
             if (videoSample) {
                 CFRelease(videoSample);
+                videoSample = NULL;
             }
         }
     }
@@ -390,7 +624,6 @@ static const void *VCamProxyAssociationKey =
                           queue:(dispatch_queue_t)queue {
 
     if (!delegate) {
-
         objc_setAssociatedObject(
             self,
             VCamProxyAssociationKey,
@@ -401,13 +634,11 @@ static const void *VCamProxyAssociationKey =
         NSLog(@"[VCam-CAMERA] Original delegate cleared");
 
         %orig(nil, queue);
-
         return;
     }
 
     if ([delegate isKindOfClass:
             [VCamCaptureDelegateProxy class]]) {
-
         %orig(delegate, queue);
         return;
     }
@@ -436,7 +667,6 @@ static const void *VCamProxyAssociationKey =
 %hook AVCaptureSession
 
 - (void)startRunning {
-
     NSLog(@"[VCam-CAMERA] Session startRunning");
 
     %orig;
@@ -451,11 +681,10 @@ static const void *VCamProxyAssociationKey =
 #pragma mark - Constructor
 
 %ctor {
-
     @autoreleasepool {
-
         VCamInitializeCameraRenderer();
 
-        NSLog(@"[VCam-CAMERA] In-place frame replacement module loaded");
+        NSLog(@"[VCam-CAMERA] Alpha composite camera module loaded opacity=%.2f",
+              VCamGetVideoOpacity());
     }
 }
