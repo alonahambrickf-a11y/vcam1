@@ -4,6 +4,9 @@
 #import "MediaPicker.h"
 #import "MediaManager.h"
 
+void VCamSetVideoOpacity(float opacity);
+float VCamGetVideoOpacity(void);
+
 static NSInteger const VCamButtonTag = 20261214;
 static BOOL VCamEnabled = NO;
 
@@ -77,15 +80,176 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
            !top.presentedViewController.isBeingDismissed;
 }
 
+#pragma mark - Opacity Controller
+
+@interface VCamOpacityViewController : UIViewController
+
+@property (nonatomic, strong) UISlider *opacitySlider;
+@property (nonatomic, strong) UILabel *percentageLabel;
+
+@end
+
+@implementation VCamOpacityViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+
+    self.view.backgroundColor =
+        [UIColor colorWithWhite:0.0 alpha:0.48];
+
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    card.layer.cornerRadius = 18.0;
+    card.clipsToBounds = YES;
+
+    [self.view addSubview:card];
+
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLabel.text = @"视频透明度";
+    titleLabel.font = [UIFont boldSystemFontOfSize:20.0];
+    titleLabel.textAlignment = NSTextAlignmentCenter;
+    titleLabel.textColor = UIColor.labelColor;
+
+    [card addSubview:titleLabel];
+
+    self.percentageLabel = [[UILabel alloc] init];
+    self.percentageLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.percentageLabel.font = [UIFont boldSystemFontOfSize:34.0];
+    self.percentageLabel.textAlignment = NSTextAlignmentCenter;
+    self.percentageLabel.textColor = UIColor.systemBlueColor;
+
+    [card addSubview:self.percentageLabel];
+
+    self.opacitySlider = [[UISlider alloc] init];
+    self.opacitySlider.translatesAutoresizingMaskIntoConstraints = NO;
+    self.opacitySlider.minimumValue = 0.0f;
+    self.opacitySlider.maximumValue = 100.0f;
+    self.opacitySlider.minimumTrackTintColor = UIColor.systemBlueColor;
+    self.opacitySlider.maximumTrackTintColor = UIColor.systemGray3Color;
+    self.opacitySlider.continuous = YES;
+
+    [self.opacitySlider addTarget:self
+                           action:@selector(opacitySliderChanged:)
+                 forControlEvents:UIControlEventValueChanged];
+
+    [card addSubview:self.opacitySlider];
+
+    UILabel *cameraLabel = [[UILabel alloc] init];
+    cameraLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    cameraLabel.text = @"0%  原摄像头";
+    cameraLabel.font = [UIFont systemFontOfSize:13.0];
+    cameraLabel.textColor = UIColor.secondaryLabelColor;
+
+    [card addSubview:cameraLabel];
+
+    UILabel *videoLabel = [[UILabel alloc] init];
+    videoLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    videoLabel.text = @"100%  完全显示视频";
+    videoLabel.font = [UIFont systemFontOfSize:13.0];
+    videoLabel.textAlignment = NSTextAlignmentRight;
+    videoLabel.textColor = UIColor.secondaryLabelColor;
+
+    [card addSubview:videoLabel];
+
+    UIButton *doneButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    doneButton.translatesAutoresizingMaskIntoConstraints = NO;
+    doneButton.backgroundColor = UIColor.systemBlueColor;
+    doneButton.layer.cornerRadius = 10.0;
+    [doneButton setTitle:@"完成" forState:UIControlStateNormal];
+    [doneButton setTitleColor:UIColor.whiteColor
+                     forState:UIControlStateNormal];
+    doneButton.titleLabel.font =
+        [UIFont boldSystemFontOfSize:16.0];
+
+    [doneButton addTarget:self
+                   action:@selector(closeOpacityPanel)
+         forControlEvents:UIControlEventTouchUpInside];
+
+    [card addSubview:doneButton];
+
+    NSLayoutConstraint *cardWidth =
+        [card.widthAnchor constraintEqualToConstant:310.0];
+    cardWidth.priority = UILayoutPriorityDefaultHigh;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [card.widthAnchor constraintLessThanOrEqualToAnchor:
+            self.view.safeAreaLayoutGuide.widthAnchor constant:-32.0],
+        cardWidth,
+
+        [titleLabel.topAnchor constraintEqualToAnchor:card.topAnchor constant:24.0],
+        [titleLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+        [titleLabel.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+
+        [self.percentageLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:18.0],
+        [self.percentageLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+        [self.percentageLabel.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+
+        [self.opacitySlider.topAnchor constraintEqualToAnchor:self.percentageLabel.bottomAnchor constant:18.0],
+        [self.opacitySlider.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:22.0],
+        [self.opacitySlider.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-22.0],
+
+        [cameraLabel.topAnchor constraintEqualToAnchor:self.opacitySlider.bottomAnchor constant:8.0],
+        [cameraLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20.0],
+
+        [videoLabel.centerYAnchor constraintEqualToAnchor:cameraLabel.centerYAnchor],
+        [videoLabel.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20.0],
+
+        [doneButton.topAnchor constraintEqualToAnchor:cameraLabel.bottomAnchor constant:22.0],
+        [doneButton.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20.0],
+        [doneButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20.0],
+        [doneButton.heightAnchor constraintEqualToConstant:44.0],
+        [doneButton.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-20.0]
+    ]];
+
+    float currentOpacity = VCamGetVideoOpacity();
+    self.opacitySlider.value = currentOpacity * 100.0f;
+
+    [self updatePercentageLabel];
+}
+
+- (void)opacitySliderChanged:(UISlider *)slider {
+    float opacity = slider.value / 100.0f;
+
+    VCamSetVideoOpacity(opacity);
+
+    [self updatePercentageLabel];
+}
+
+- (void)updatePercentageLabel {
+    NSInteger percentage =
+        (NSInteger)roundf(self.opacitySlider.value);
+
+    self.percentageLabel.text =
+        [NSString stringWithFormat:@"%ld%%", (long)percentage];
+}
+
+- (void)closeOpacityPanel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (BOOL)prefersStatusBarHidden {
+    return YES;
+}
+
+@end
+
 #pragma mark - Entry
 
 @interface VCamEntry : NSObject
+
 + (void)openControlPanel;
 + (void)openPicker;
 + (void)openPickerFromButton:(UIButton *)sender;
++ (void)openOpacityControl;
+
 + (void)showMessage:(NSString *)message
               title:(NSString *)title
      fromController:(UIViewController *)controller;
+
 @end
 
 @implementation VCamEntry
@@ -111,6 +275,63 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
 
 + (void)openPickerFromButton:(UIButton *)sender {
     [self openControlPanel];
+}
+
++ (void)openOpacityControl {
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(),
+        ^{
+            UIApplication *app = [UIApplication sharedApplication];
+            UIWindow *keyWindow = nil;
+
+            for (UIScene *scene in app.connectedScenes) {
+                if (scene.activationState !=
+                    UISceneActivationStateForegroundActive) {
+                    continue;
+                }
+
+                if (![scene isKindOfClass:[UIWindowScene class]]) {
+                    continue;
+                }
+
+                for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                    if (window.isKeyWindow &&
+                        !window.hidden &&
+                        window.alpha > 0) {
+                        keyWindow = window;
+                        break;
+                    }
+                }
+
+                if (keyWindow) break;
+            }
+
+            UIViewController *top =
+                VCamTopViewController(keyWindow.rootViewController);
+
+            if (!top || !top.view.window ||
+                top.isBeingPresented ||
+                top.isBeingDismissed ||
+                top.presentedViewController) {
+                NSLog(@"[VCam] Opacity panel presenter unavailable");
+                return;
+            }
+
+            VCamOpacityViewController *controller =
+                [[VCamOpacityViewController alloc] init];
+
+            controller.modalPresentationStyle =
+                UIModalPresentationOverFullScreen;
+
+            controller.modalTransitionStyle =
+                UIModalTransitionStyleCrossDissolve;
+
+            [top presentViewController:controller
+                              animated:YES
+                            completion:nil];
+        }
+    );
 }
 
 + (void)openControlPanel {
@@ -191,7 +412,18 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
             [self openPicker];
         }]];
 
-        // 2. 原摄像头
+        // 2. 视频透明度
+        [panel addAction:
+            [UIAlertAction actionWithTitle:
+                [NSString stringWithFormat:@"视频透明度（%.0f%%）",
+                    VCamGetVideoOpacity() * 100.0f]
+                                     style:UIAlertActionStyleDefault
+                                   handler:^(__unused UIAlertAction *action) {
+
+            [self openOpacityControl];
+        }]];
+
+        // 3. 原摄像头
         [panel addAction:
             [UIAlertAction actionWithTitle:@"原摄像头（禁用 VCam）"
                                      style:UIAlertActionStyleDefault
@@ -209,7 +441,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
               fromController:top];
         }]];
 
-        // 3. 黑屏
+        // 4. 黑屏
         [panel addAction:
             [UIAlertAction actionWithTitle:@"黑屏画面"
                                      style:UIAlertActionStyleDefault
@@ -228,7 +460,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
               fromController:top];
         }]];
 
-        // 4. 图片入口
+        // 5. 图片入口
         [panel addAction:
             [UIAlertAction actionWithTitle:@"静态图片（开发中）"
                                      style:UIAlertActionStyleDefault
@@ -242,7 +474,7 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
               fromController:top];
         }]];
 
-        // 5. 启用 VCam
+        // 6. 启用 VCam
         [panel addAction:
             [UIAlertAction actionWithTitle:@"启用 VCam"
                                      style:UIAlertActionStyleDefault
@@ -646,7 +878,10 @@ static BOOL VCamHasPresentedController(UIViewController *root) {
 
 %ctor {
     @autoreleasepool {
-        NSLog(@"[VCam] Control panel build loaded");
+        NSLog(@"[VCam] Control panel with opacity slider loaded");
+
+        // 默认 100%：完全显示 MP4。
+        VCamSetVideoOpacity(1.0f);
 
         dispatch_async(dispatch_get_main_queue(), ^{
             NSNotificationCenter *center =
