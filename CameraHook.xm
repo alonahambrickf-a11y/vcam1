@@ -2,11 +2,18 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <objc/runtime.h>
 
 #import "MediaManager.h"
 
-#pragma mark - VCam Delegate Proxy
+#pragma mark - Diagnostics
+
+static NSUInteger VCamCameraCallbackCount = 0;
+static NSUInteger VCamReplacementCount = 0;
+static BOOL VCamLoggedEmptyFrame = NO;
+
+#pragma mark - Delegate Proxy
 
 @interface VCamCaptureDelegateProxy : NSObject
 <AVCaptureVideoDataOutputSampleBufferDelegate>
@@ -20,6 +27,7 @@
 @implementation VCamCaptureDelegateProxy
 
 - (instancetype)initWithDelegate:(id)delegate {
+
     self = [super init];
 
     if (self) {
@@ -30,6 +38,7 @@
 }
 
 - (BOOL)respondsToSelector:(SEL)selector {
+
     if ([super respondsToSelector:selector]) {
         return YES;
     }
@@ -38,103 +47,188 @@
 }
 
 - (id)forwardingTargetForSelector:(SEL)selector {
-    if ([self.originalDelegate respondsToSelector:selector]) {
-        return self.originalDelegate;
+
+    id delegate = self.originalDelegate;
+
+    if (delegate &&
+        [delegate respondsToSelector:selector]) {
+
+        return delegate;
     }
 
     return [super forwardingTargetForSelector:selector];
 }
 
+#pragma mark - Camera Callback
+
 - (void)captureOutput:(AVCaptureOutput *)output
 didOutputSampleBuffer:(CMSampleBufferRef)cameraSample
        fromConnection:(AVCaptureConnection *)connection {
 
-    id delegate = self.originalDelegate;
+    @autoreleasepool {
 
-    if (!delegate ||
-        ![delegate respondsToSelector:
-          @selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
-        return;
-    }
+        id delegate = self.originalDelegate;
 
-    MediaManager *manager = [MediaManager sharedManager];
+        if (!delegate ||
+            ![delegate respondsToSelector:
+              @selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
 
-    CMSampleBufferRef videoSample = NULL;
-    CMSampleBufferRef deliverySample = cameraSample;
+            return;
+        }
 
-    BOOL replacing =
-        manager.mode == VCamModeVideo &&
-        manager.isRunning;
+        VCamCameraCallbackCount++;
 
-    if (replacing) {
-        videoSample = [manager nextVideoFrame];
+        if (VCamCameraCallbackCount == 1 ||
+            VCamCameraCallbackCount % 300 == 0) {
 
-        if (videoSample) {
-            CMSampleTimingInfo timing;
+            CVPixelBufferRef cameraPixelBuffer =
+                CMSampleBufferGetImageBuffer(cameraSample);
 
-            OSStatus timingStatus =
-                CMSampleBufferGetSampleTimingInfo(
-                    cameraSample,
-                    0,
-                    &timing
-                );
+            OSType cameraFormat = cameraPixelBuffer
+                ? CVPixelBufferGetPixelFormatType(cameraPixelBuffer)
+                : 0;
 
-            if (timingStatus == noErr) {
-                CMSampleBufferRef retimedSample = NULL;
+            size_t cameraWidth = cameraPixelBuffer
+                ? CVPixelBufferGetWidth(cameraPixelBuffer)
+                : 0;
 
-                OSStatus copyStatus =
-                    CMSampleBufferCreateCopyWithNewTiming(
-                        kCFAllocatorDefault,
-                        videoSample,
-                        1,
-                        &timing,
-                        &retimedSample
-                    );
+            size_t cameraHeight = cameraPixelBuffer
+                ? CVPixelBufferGetHeight(cameraPixelBuffer)
+                : 0;
 
-                if (copyStatus == noErr && retimedSample) {
-                    deliverySample = retimedSample;
-                } else {
-                    NSLog(@"[VCam-CAMERA] Retiming failed: %d",
-                          (int)copyStatus);
-                }
-            }
+            NSLog(@"[VCam-CAMERA] Callback=%lu camera=%zux%zu format=%u",
+                  (unsigned long)VCamCameraCallbackCount,
+                  cameraWidth,
+                  cameraHeight,
+                  (unsigned int)cameraFormat);
+        }
 
-            static NSUInteger replacementCount = 0;
-            replacementCount++;
+        MediaManager *manager = [MediaManager sharedManager];
 
-            if (replacementCount == 1 ||
-                replacementCount % 120 == 0) {
-                CVPixelBufferRef pixelBuffer =
+        CMSampleBufferRef videoSample = NULL;
+        CMSampleBufferRef replacementSample = NULL;
+
+        CMSampleBufferRef deliverySample = cameraSample;
+
+        BOOL replacing =
+            manager.mode == VCamModeVideo &&
+            manager.isRunning;
+
+        if (replacing) {
+
+            videoSample = [manager nextVideoFrame];
+
+            if (videoSample) {
+
+                CVPixelBufferRef videoPixelBuffer =
                     CMSampleBufferGetImageBuffer(videoSample);
 
-                NSLog(@"[VCam-CAMERA] Replacement frame=%lu size=%zux%zu",
-                      (unsigned long)replacementCount,
-                      pixelBuffer ?
-                      CVPixelBufferGetWidth(pixelBuffer) : 0,
-                      pixelBuffer ?
-                      CVPixelBufferGetHeight(pixelBuffer) : 0);
-            }
-        } else {
-            static BOOL loggedEmpty = NO;
+                if (videoPixelBuffer) {
 
-            if (!loggedEmpty) {
-                NSLog(@"[VCam-CAMERA] No MP4 frame available; using camera frame");
-                loggedEmpty = YES;
+                    size_t videoWidth =
+                        CVPixelBufferGetWidth(videoPixelBuffer);
+
+                    size_t videoHeight =
+                        CVPixelBufferGetHeight(videoPixelBuffer);
+
+                    OSType videoFormat =
+                        CVPixelBufferGetPixelFormatType(videoPixelBuffer);
+
+                    CMSampleTimingInfo timing;
+                    OSStatus timingStatus = noErr;
+
+                    // 优先使用 TikTok 当前摄像头帧的时间戳。
+                    timingStatus =
+                        CMSampleBufferGetSampleTimingInfo(
+                            cameraSample,
+                            0,
+                            &timing
+                        );
+
+                    // 如果摄像头帧时间信息不可用，
+                    // 尝试使用 MP4 帧自身的时间信息。
+                    if (timingStatus != noErr) {
+
+                        timingStatus =
+                            CMSampleBufferGetSampleTimingInfo(
+                                videoSample,
+                                0,
+                                &timing
+                            );
+
+                        if (timingStatus != noErr) {
+                            NSLog(@"[VCam-CAMERA] Cannot obtain sample timing: %d",
+                                  (int)timingStatus);
+                        }
+                    }
+
+                    if (timingStatus == noErr) {
+
+                        OSStatus copyStatus =
+                            CMSampleBufferCreateCopyWithNewTiming(
+                                kCFAllocatorDefault,
+                                videoSample,
+                                1,
+                                &timing,
+                                &replacementSample
+                            );
+
+                        if (copyStatus == noErr &&
+                            replacementSample) {
+
+                            deliverySample = replacementSample;
+
+                            VCamReplacementCount++;
+
+                            if (VCamReplacementCount == 1 ||
+                                VCamReplacementCount % 120 == 0) {
+
+                                NSLog(@"[VCam-CAMERA] REPLACED frame=%lu size=%zux%zu format=%u",
+                                      (unsigned long)VCamReplacementCount,
+                                      videoWidth,
+                                      videoHeight,
+                                      (unsigned int)videoFormat);
+                            }
+
+                            VCamLoggedEmptyFrame = NO;
+
+                        } else {
+
+                            NSLog(@"[VCam-CAMERA] CreateCopyWithNewTiming failed: %d",
+                                  (int)copyStatus);
+                        }
+                    }
+
+                } else {
+
+                    NSLog(@"[VCam-CAMERA] MP4 sample has no image buffer");
+                }
+
+            } else {
+
+                if (!VCamLoggedEmptyFrame) {
+
+                    NSLog(@"[VCam-CAMERA] No MP4 frame available; using camera frame");
+
+                    VCamLoggedEmptyFrame = YES;
+                }
             }
         }
-    }
 
-    [delegate captureOutput:output
-     didOutputSampleBuffer:deliverySample
-            fromConnection:connection];
+        // 将替换帧或原始摄像头帧交给 TikTok 原始 Delegate。
+        [delegate captureOutput:output
+          didOutputSampleBuffer:deliverySample
+                 fromConnection:connection];
 
-    if (deliverySample != cameraSample &&
-        deliverySample != videoSample) {
-        CFRelease(deliverySample);
-    }
+        // 释放我们创建的替换 SampleBuffer。
+        if (replacementSample) {
+            CFRelease(replacementSample);
+        }
 
-    if (videoSample) {
-        CFRelease(videoSample);
+        // nextVideoFrame 返回的是 retained 对象。
+        if (videoSample) {
+            CFRelease(videoSample);
+        }
     }
 }
 
@@ -151,6 +245,7 @@ static const void *VCamProxyAssociationKey =
                           queue:(dispatch_queue_t)queue {
 
     if (!delegate) {
+
         objc_setAssociatedObject(
             self,
             VCamProxyAssociationKey,
@@ -161,11 +256,13 @@ static const void *VCamProxyAssociationKey =
         NSLog(@"[VCam-CAMERA] Original delegate cleared");
 
         %orig(nil, queue);
+
         return;
     }
 
     if ([delegate isKindOfClass:
          [VCamCaptureDelegateProxy class]]) {
+
         %orig(delegate, queue);
         return;
     }
@@ -174,6 +271,7 @@ static const void *VCamProxyAssociationKey =
         [[VCamCaptureDelegateProxy alloc]
             initWithDelegate:delegate];
 
+    // 由 AVCaptureVideoDataOutput 持有代理对象。
     objc_setAssociatedObject(
         self,
         VCamProxyAssociationKey,
@@ -189,11 +287,12 @@ static const void *VCamProxyAssociationKey =
 
 %end
 
-#pragma mark - Session Diagnostics
+#pragma mark - Capture Session Diagnostics
 
 %hook AVCaptureSession
 
 - (void)startRunning {
+
     NSLog(@"[VCam-CAMERA] Session startRunning");
 
     %orig;
@@ -208,7 +307,9 @@ static const void *VCamProxyAssociationKey =
 #pragma mark - Constructor
 
 %ctor {
+
     @autoreleasepool {
+
         NSLog(@"[VCam-CAMERA] Frame replacement module loaded");
     }
 }
