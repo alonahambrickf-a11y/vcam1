@@ -2,96 +2,205 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
-#import <CoreVideo/CoreVideo.h>
+#import <objc/runtime.h>
 
-#pragma mark - VCam Camera Diagnostics
+#import "MediaManager.h"
 
-static void VCamLogOutputInfo(AVCaptureVideoDataOutput *output) {
-    if (!output) return;
+#pragma mark - VCam Delegate Proxy
 
-    id delegate = output.sampleBufferDelegate;
+@interface VCamCaptureDelegateProxy : NSObject
+<AVCaptureVideoDataOutputSampleBufferDelegate>
 
-    NSLog(@"[VCam-CAMERA] VideoOutput=%p class=%@ delegate=%p delegateClass=%@ queue=%@",
-          output,
-          NSStringFromClass([output class]),
-          delegate,
-          delegate ? NSStringFromClass([delegate class]) : @"nil",
-          output.sampleBufferCallbackQueue);
+@property (nonatomic, weak) id originalDelegate;
 
-    NSLog(@"[VCam-CAMERA] AvailablePixelFormats=%@",
-          output.availableVideoCVPixelFormatTypes);
+- (instancetype)initWithDelegate:(id)delegate;
+
+@end
+
+@implementation VCamCaptureDelegateProxy
+
+- (instancetype)initWithDelegate:(id)delegate {
+    self = [super init];
+
+    if (self) {
+        _originalDelegate = delegate;
+    }
+
+    return self;
 }
 
-static void VCamLogSessionInfo(AVCaptureSession *session) {
-    if (!session) return;
+- (BOOL)respondsToSelector:(SEL)selector {
+    if ([super respondsToSelector:selector]) {
+        return YES;
+    }
 
-    NSLog(@"[VCam-CAMERA] Session=%p class=%@ running=%d preset=%@ inputs=%lu outputs=%lu",
-          session,
-          NSStringFromClass([session class]),
-          session.isRunning,
-          session.sessionPreset,
-          (unsigned long)session.inputs.count,
-          (unsigned long)session.outputs.count);
+    return [self.originalDelegate respondsToSelector:selector];
+}
 
-    for (AVCaptureOutput *output in session.outputs) {
-        if ([output isKindOfClass:[AVCaptureVideoDataOutput class]]) {
-            VCamLogOutputInfo((AVCaptureVideoDataOutput *)output);
+- (id)forwardingTargetForSelector:(SEL)selector {
+    if ([self.originalDelegate respondsToSelector:selector]) {
+        return self.originalDelegate;
+    }
+
+    return [super forwardingTargetForSelector:selector];
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output
+didOutputSampleBuffer:(CMSampleBufferRef)cameraSample
+       fromConnection:(AVCaptureConnection *)connection {
+
+    id delegate = self.originalDelegate;
+
+    if (!delegate ||
+        ![delegate respondsToSelector:
+          @selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+        return;
+    }
+
+    MediaManager *manager = [MediaManager sharedManager];
+
+    CMSampleBufferRef videoSample = NULL;
+    CMSampleBufferRef deliverySample = cameraSample;
+
+    BOOL replacing =
+        manager.mode == VCamModeVideo &&
+        manager.isRunning;
+
+    if (replacing) {
+        videoSample = [manager nextVideoFrame];
+
+        if (videoSample) {
+            CMSampleTimingInfo timing;
+
+            OSStatus timingStatus =
+                CMSampleBufferGetSampleTimingInfo(
+                    cameraSample,
+                    0,
+                    &timing
+                );
+
+            if (timingStatus == noErr) {
+                CMSampleBufferRef retimedSample = NULL;
+
+                OSStatus copyStatus =
+                    CMSampleBufferCreateCopyWithNewTiming(
+                        kCFAllocatorDefault,
+                        videoSample,
+                        1,
+                        &timing,
+                        &retimedSample
+                    );
+
+                if (copyStatus == noErr && retimedSample) {
+                    deliverySample = retimedSample;
+                } else {
+                    NSLog(@"[VCam-CAMERA] Retiming failed: %d",
+                          (int)copyStatus);
+                }
+            }
+
+            static NSUInteger replacementCount = 0;
+            replacementCount++;
+
+            if (replacementCount == 1 ||
+                replacementCount % 120 == 0) {
+                CVPixelBufferRef pixelBuffer =
+                    CMSampleBufferGetImageBuffer(videoSample);
+
+                NSLog(@"[VCam-CAMERA] Replacement frame=%lu size=%zux%zu",
+                      (unsigned long)replacementCount,
+                      pixelBuffer ?
+                      CVPixelBufferGetWidth(pixelBuffer) : 0,
+                      pixelBuffer ?
+                      CVPixelBufferGetHeight(pixelBuffer) : 0);
+            }
         } else {
-            NSLog(@"[VCam-CAMERA] OtherOutput class=%@",
-                  NSStringFromClass([output class]));
+            static BOOL loggedEmpty = NO;
+
+            if (!loggedEmpty) {
+                NSLog(@"[VCam-CAMERA] No MP4 frame available; using camera frame");
+                loggedEmpty = YES;
+            }
         }
     }
-}
 
-#pragma mark - AVCaptureSession
+    [delegate captureOutput:output
+     didOutputSampleBuffer:deliverySample
+            fromConnection:connection];
 
-%hook AVCaptureSession
+    if (deliverySample != cameraSample &&
+        deliverySample != videoSample) {
+        CFRelease(deliverySample);
+    }
 
-- (void)startRunning {
-    NSLog(@"[VCam-CAMERA] AVCaptureSession startRunning");
-    %orig;
-    VCamLogSessionInfo(self);
-}
-
-- (void)addOutput:(AVCaptureOutput *)output {
-    NSLog(@"[VCam-CAMERA] AVCaptureSession addOutput class=%@",
-          output ? NSStringFromClass([output class]) : @"nil");
-
-    %orig;
-
-    if ([output isKindOfClass:[AVCaptureVideoDataOutput class]]) {
-        VCamLogOutputInfo((AVCaptureVideoDataOutput *)output);
+    if (videoSample) {
+        CFRelease(videoSample);
     }
 }
 
-- (BOOL)canAddOutput:(AVCaptureOutput *)output {
-    BOOL result = %orig;
+@end
 
-    NSLog(@"[VCam-CAMERA] canAddOutput class=%@ result=%d",
-          output ? NSStringFromClass([output class]) : @"nil",
-          result);
+#pragma mark - Delegate Installation
 
-    return result;
-}
-
-%end
-
-#pragma mark - AVCaptureVideoDataOutput
+static const void *VCamProxyAssociationKey =
+    &VCamProxyAssociationKey;
 
 %hook AVCaptureVideoDataOutput
 
 - (void)setSampleBufferDelegate:(id)delegate
                           queue:(dispatch_queue_t)queue {
 
-    NSLog(@"[VCam-CAMERA] setSampleBufferDelegate output=%p delegate=%p class=%@ queue=%@",
-          self,
-          delegate,
-          delegate ? NSStringFromClass([delegate class]) : @"nil",
-          queue);
+    if (!delegate) {
+        objc_setAssociatedObject(
+            self,
+            VCamProxyAssociationKey,
+            nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        );
+
+        NSLog(@"[VCam-CAMERA] Original delegate cleared");
+
+        %orig(nil, queue);
+        return;
+    }
+
+    if ([delegate isKindOfClass:
+         [VCamCaptureDelegateProxy class]]) {
+        %orig(delegate, queue);
+        return;
+    }
+
+    VCamCaptureDelegateProxy *proxy =
+        [[VCamCaptureDelegateProxy alloc]
+            initWithDelegate:delegate];
+
+    objc_setAssociatedObject(
+        self,
+        VCamProxyAssociationKey,
+        proxy,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC
+    );
+
+    NSLog(@"[VCam-CAMERA] Installing proxy original=%@",
+          NSStringFromClass([delegate class]));
+
+    %orig(proxy, queue);
+}
+
+%end
+
+#pragma mark - Session Diagnostics
+
+%hook AVCaptureSession
+
+- (void)startRunning {
+    NSLog(@"[VCam-CAMERA] Session startRunning");
 
     %orig;
 
-    VCamLogOutputInfo(self);
+    NSLog(@"[VCam-CAMERA] Session running=%d outputs=%lu",
+          self.isRunning,
+          (unsigned long)self.outputs.count);
 }
 
 %end
@@ -100,6 +209,6 @@ static void VCamLogSessionInfo(AVCaptureSession *session) {
 
 %ctor {
     @autoreleasepool {
-        NSLog(@"[VCam-CAMERA] Camera diagnostic module loaded");
+        NSLog(@"[VCam-CAMERA] Frame replacement module loaded");
     }
 }
