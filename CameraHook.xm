@@ -34,6 +34,9 @@ static void VCamLogOutputInfo(AVCaptureVideoDataOutput *output) {
           delegate,
           delegate ? NSStringFromClass([delegate class]) : @"nil",
           output.sampleBufferCallbackQueue);
+
+    NSLog(@"[VCam-CAMERA] PixelFormats=%@",
+          output.availableVideoCVPixelFormatTypes);
 }
 
 static void VCamLogSessionInfo(AVCaptureSession *session) {
