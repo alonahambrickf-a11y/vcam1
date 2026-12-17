@@ -11,12 +11,17 @@
 @property (nonatomic, strong, nullable) AVAssetReader *videoReader;
 @property (nonatomic, strong, nullable) AVAssetReaderTrackOutput *videoOutput;
 
-// 保护 Reader 的读取、重置和释放。
-// 使用递归锁，因为 nextVideoFrame 在循环播放时需要调用 resetReaders。
 @property (nonatomic, strong) NSRecursiveLock *readerLock;
 
 @property (nonatomic, strong, nullable) AVPlayer *audioPlayer;
 @property (nonatomic, strong, nullable) AVPlayerLooper *audioLooper;
+
+// 与 AVPlayer 音频时钟同步的视频帧缓存。
+// 这两个 CMSampleBuffer 由本类持有，释放时必须 CFRelease。
+@property (nonatomic, assign) CMSampleBufferRef pendingVideoSample;
+@property (nonatomic, assign) CMSampleBufferRef lastVideoSample;
+@property (nonatomic, assign) double lastAudioClockSeconds;
+@property (nonatomic, assign) BOOL hasLastAudioClock;
 
 @property (nonatomic, copy, nullable) VCamVideoFrameHandler frameOutputHandler;
 @property (nonatomic, assign) BOOL frameOutputActive;
@@ -80,10 +85,28 @@
 
 #pragma mark - Reader Cleanup
 
+- (void)clearVideoSyncBuffers {
+
+    if (self.pendingVideoSample) {
+        CFRelease(self.pendingVideoSample);
+        self.pendingVideoSample = NULL;
+    }
+
+    if (self.lastVideoSample) {
+        CFRelease(self.lastVideoSample);
+        self.lastVideoSample = NULL;
+    }
+}
+
 - (void)cleanupReader {
     [self lockReader];
 
     @try {
+        [self clearVideoSyncBuffers];
+
+        self.hasLastAudioClock = NO;
+        self.lastAudioClockSeconds = 0.0;
+
         AVAssetReader *reader = self.videoReader;
 
         if (reader &&
@@ -386,7 +409,7 @@
 
     [self lockReader];
 
-    CMSampleBufferRef sample = NULL;
+    CMSampleBufferRef returnedSample = NULL;
 
     @try {
 
@@ -398,38 +421,142 @@
             return NULL;
         }
 
-        if (self.videoReader.status != AVAssetReaderStatusReading) {
+        // AVPlayer 是音频播放的主时钟。
+        // 摄像头回调可能慢于 MP4 原始帧率，因此不能每次回调只取一帧；
+        // 必须丢弃已经落后于音频时钟的旧帧。
+        CMTime audioTime = self.audioPlayer.currentTime;
+        double audioSeconds = CMTimeGetSeconds(audioTime);
 
-            if (!(self.loopPlayback &&
-                  self.videoReader.status == AVAssetReaderStatusCompleted)) {
+        BOOL audioClockValid =
+            self.audioPlayer != nil &&
+            CMTIME_IS_NUMERIC(audioTime) &&
+            isfinite(audioSeconds) &&
+            audioSeconds >= 0.0;
 
+        if (audioClockValid) {
+
+            // AVPlayerLooper 切换到下一轮时，当前项目时间会回到开头。
+            // 检测到时间倒退后，视频 Reader 也必须重新从头开始。
+            BOOL clockWrapped =
+                self.hasLastAudioClock &&
+                audioSeconds + 0.5 < self.lastAudioClockSeconds;
+
+            if (clockWrapped) {
+
+                NSLog(@"[VCam-SYNC] Audio clock wrapped %.3f -> %.3f; resetting video reader",
+                      self.lastAudioClockSeconds,
+                      audioSeconds);
+
+                [self resetReaders];
+            }
+
+            self.lastAudioClockSeconds = audioSeconds;
+            self.hasLastAudioClock = YES;
+
+        } else {
+
+            // 音频时钟尚未就绪（例如 AVPlayer 正在准备）时，
+            // 暂时退回顺序读取，避免因为无效时间戳而卡住画面。
+            if (self.videoReader.status != AVAssetReaderStatusReading) {
                 return NULL;
             }
-        }
 
-        sample = [self.videoOutput copyNextSampleBuffer];
+            CMSampleBufferRef sample =
+                [self.videoOutput copyNextSampleBuffer];
 
-        if (!sample &&
-            self.loopPlayback &&
-            self.videoReader.status == AVAssetReaderStatusCompleted) {
-
-            NSLog(@"[VCam] Video reached end. Restarting reader.");
-
-            [self resetReaders];
-
-            if (self.videoReader &&
-                self.videoOutput &&
-                self.videoReader.status == AVAssetReaderStatusReading) {
-
-                sample = [self.videoOutput copyNextSampleBuffer];
+            if (!sample) {
+                return NULL;
             }
+
+            if (self.lastVideoSample) {
+                CFRelease(self.lastVideoSample);
+            }
+
+            self.lastVideoSample = sample;
+            returnedSample = (CMSampleBufferRef)CFRetain(sample);
+            return returnedSample;
         }
 
-        if (!sample) {
+        if (!self.videoReader || !self.videoOutput) {
             return NULL;
         }
 
-        return sample;
+        // 音频时间略微向前留出 20ms 容差，避免因时钟读取边界
+        // 导致本应显示的当前帧被误判为未来帧。
+        double targetSeconds = audioSeconds + 0.020;
+        NSUInteger droppedFrames = 0;
+
+        while (YES) {
+
+            CMSampleBufferRef candidate = NULL;
+
+            if (self.pendingVideoSample) {
+                candidate = self.pendingVideoSample;
+                self.pendingVideoSample = NULL;
+            } else {
+
+                if (self.videoReader.status != AVAssetReaderStatusReading) {
+                    break;
+                }
+
+                candidate = [self.videoOutput copyNextSampleBuffer];
+
+                if (!candidate) {
+                    break;
+                }
+            }
+
+            CMTime presentationTime =
+                CMSampleBufferGetPresentationTimeStamp(candidate);
+
+            double frameSeconds = CMTimeGetSeconds(presentationTime);
+
+            BOOL frameTimeValid =
+                CMTIME_IS_NUMERIC(presentationTime) &&
+                isfinite(frameSeconds) &&
+                frameSeconds >= 0.0;
+
+            // 时间戳无效时，将该帧作为当前可用帧，避免永久卡住。
+            if (frameTimeValid && frameSeconds > targetSeconds) {
+
+                // 这是第一帧尚未到播放时刻的未来帧，留到下一次回调。
+                self.pendingVideoSample = candidate;
+                break;
+            }
+
+            // 该帧已经到达音频播放时间：替换缓存帧。
+            // 如果前面已有缓存帧，它就被跳过，视频不会越积越慢。
+            if (self.lastVideoSample) {
+                CFRelease(self.lastVideoSample);
+            }
+
+            self.lastVideoSample = candidate;
+
+            if (frameTimeValid &&
+                frameSeconds < audioSeconds - 0.050) {
+                droppedFrames++;
+            }
+        }
+
+        if (droppedFrames > 0) {
+            static uint64_t syncDropLogCount = 0;
+            syncDropLogCount++;
+
+            if (syncDropLogCount == 1 || syncDropLogCount % 60 == 0) {
+                NSLog(@"[VCam-SYNC] Dropped late video frames=%lu audio=%.3f",
+                      (unsigned long)droppedFrames,
+                      audioSeconds);
+            }
+        }
+
+        // 如果当前摄像头回调比视频帧率快，重复交付上一帧；
+        // 不会为了等下一帧而阻塞 TikTok 摄像头队列。
+        if (self.lastVideoSample) {
+            returnedSample =
+                (CMSampleBufferRef)CFRetain(self.lastVideoSample);
+        }
+
+        return returnedSample;
 
     } @finally {
         [self unlockReader];
