@@ -3,9 +3,11 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreMedia/CoreMedia.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
 #import <stdarg.h>
+#include <stdint.h>
 
 #pragma mark - Diagnostic Logger
 
@@ -88,25 +90,108 @@ static void VCamLogAudioUnit(NSString *event,
         AudioComponentGetDescription(component, &desc);
     }
 
-    if (hasBus) {
+    VCamAudioDiag(
+        @"AudioUnit %@ unit=%p bus=%u type=0x%08X subtype=0x%08X manufacturer=0x%08X",
+        event,
+        unit,
+        (unsigned int)bus,
+        (unsigned int)desc.componentType,
+        (unsigned int)desc.componentSubType,
+        (unsigned int)desc.componentManufacturer
+    );
+}
+
+#pragma mark - AudioUnit Stream Format
+
+static NSMutableSet *VCamAudioSeenFormats;
+
+static void VCamLogStreamFormat(AudioUnit unit,
+                                AudioUnitScope scope,
+                                AudioUnitElement element,
+                                NSString *label)
+{
+    static dispatch_once_t onceToken;
+
+    dispatch_once(&onceToken, ^{
+        VCamAudioSeenFormats = [NSMutableSet set];
+    });
+
+    NSString *key = [NSString stringWithFormat:
+                     @"%p-%u-%u",
+                     unit,
+                     (unsigned int)scope,
+                     (unsigned int)element];
+
+    @synchronized(VCamAudioSeenFormats) {
+        if ([VCamAudioSeenFormats containsObject:key]) {
+            return;
+        }
+
+        [VCamAudioSeenFormats addObject:key];
+    }
+
+    AudioStreamBasicDescription format = {0};
+    UInt32 size = sizeof(format);
+
+    OSStatus status = AudioUnitGetProperty(
+        unit,
+        kAudioUnitProperty_StreamFormat,
+        scope,
+        element,
+        &format,
+        &size
+    );
+
+    if (status != noErr) {
         VCamAudioDiag(
-            @"AudioUnit %@ unit=%p bus=%u type=0x%08X subtype=0x%08X manufacturer=0x%08X",
-            event,
-            unit,
-            (unsigned int)bus,
-            (unsigned int)desc.componentType,
-            (unsigned int)desc.componentSubType,
-            (unsigned int)desc.componentManufacturer
+            @"StreamFormat %@ scope=%u element=%u status=%d",
+            label,
+            (unsigned int)scope,
+            (unsigned int)element,
+            (int)status
         );
-    } else {
-        VCamAudioDiag(
-            @"AudioUnit %@ unit=%p type=0x%08X subtype=0x%08X manufacturer=0x%08X",
-            event,
-            unit,
-            (unsigned int)desc.componentType,
-            (unsigned int)desc.componentSubType,
-            (unsigned int)desc.componentManufacturer
-        );
+        return;
+    }
+
+    VCamAudioDiag(
+        @"StreamFormat %@ scope=%u element=%u rate=%.1f formatID=0x%08X flags=0x%08X channels=%u bits=%u bytesPerFrame=%u bytesPerPacket=%u",
+        label,
+        (unsigned int)scope,
+        (unsigned int)element,
+        format.mSampleRate,
+        (unsigned int)format.mFormatID,
+        (unsigned int)format.mFormatFlags,
+        (unsigned int)format.mChannelsPerFrame,
+        (unsigned int)format.mBitsPerChannel,
+        (unsigned int)format.mBytesPerFrame,
+        (unsigned int)format.mBytesPerPacket
+    );
+}
+
+#pragma mark - AudioUnit Render Counters
+
+static NSMutableDictionary *VCamAudioRenderCounters;
+
+static uint64_t VCamNextRenderCount(AudioUnit unit, UInt32 bus)
+{
+    static dispatch_once_t onceToken;
+
+    dispatch_once(&onceToken, ^{
+        VCamAudioRenderCounters = [NSMutableDictionary dictionary];
+    });
+
+    NSString *key = [NSString stringWithFormat:@"%p-%u", unit, bus];
+
+    @synchronized(VCamAudioRenderCounters) {
+        NSNumber *oldValue = VCamAudioRenderCounters[key];
+
+        uint64_t count = oldValue
+            ? oldValue.unsignedLongLongValue + 1
+            : 1;
+
+        VCamAudioRenderCounters[key] = @(count);
+
+        return count;
     }
 }
 
@@ -248,13 +333,40 @@ static void VCamLogAudioUnit(NSString *event,
                   block:(AVAudioNodeTapBlock)tapBlock
 {
     VCamAudioDiag(
-        @"AVAudioInputNode installTap bus=%u bufferSize=%u format=%@",
+        @"AVAudioInputNode installTap bus=%u bufferSize=%u format=%@ block=%@",
         (unsigned int)bus,
         (unsigned int)bufferSize,
-        format
+        format,
+        tapBlock ? @"YES" : @"NO"
     );
 
-    %orig;
+    if (!tapBlock) {
+        %orig;
+        return;
+    }
+
+    __block uint64_t tapCount = 0;
+
+    AVAudioNodeTapBlock wrappedBlock =
+    ^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+
+        tapCount++;
+
+        if (tapCount <= 3 || tapCount % 500 == 0) {
+            VCamAudioDiag(
+                @"AVAudioInputNode TAP callback count=%llu frames=%u channels=%u sampleRate=%.1f format=%@",
+                (unsigned long long)tapCount,
+                buffer ? (unsigned int)buffer.frameLength : 0,
+                buffer ? (unsigned int)buffer.format.channelCount : 0,
+                buffer ? buffer.format.sampleRate : 0,
+                buffer ? buffer.format : nil
+            );
+        }
+
+        tapBlock(buffer, when);
+    };
+
+    %orig(bus, bufferSize, format, wrappedBlock);
 }
 
 %end
@@ -278,7 +390,67 @@ static void VCamLogAudioUnit(NSString *event,
 
 %end
 
-#pragma mark - AudioUnit Diagnostics
+#pragma mark - AudioUnit Property Diagnostics
+
+%hookf(OSStatus,
+       AudioUnitSetProperty,
+       AudioUnit inUnit,
+       AudioUnitPropertyID inID,
+       AudioUnitScope inScope,
+       AudioUnitElement inElement,
+       const void *inData,
+       UInt32 inDataSize)
+{
+    if (inID == kAudioOutputUnitProperty_EnableIO &&
+        inData &&
+        inDataSize >= sizeof(UInt32)) {
+
+        UInt32 enabled = *((const UInt32 *)inData);
+
+        VCamLogAudioUnit(
+            @"SetProperty EnableIO",
+            inUnit,
+            inElement,
+            YES
+        );
+
+        VCamAudioDiag(
+            @"AudioUnit EnableIO scope=%u element=%u enabled=%u",
+            (unsigned int)inScope,
+            (unsigned int)inElement,
+            (unsigned int)enabled
+        );
+    }
+
+    if (inID == kAudioUnitProperty_StreamFormat &&
+        inData &&
+        inDataSize >= sizeof(AudioStreamBasicDescription)) {
+
+        const AudioStreamBasicDescription *format =
+            (const AudioStreamBasicDescription *)inData;
+
+        VCamAudioDiag(
+            @"AudioUnit SetStreamFormat scope=%u element=%u rate=%.1f formatID=0x%08X channels=%u bits=%u",
+            (unsigned int)inScope,
+            (unsigned int)inElement,
+            format->mSampleRate,
+            (unsigned int)format->mFormatID,
+            (unsigned int)format->mChannelsPerFrame,
+            (unsigned int)format->mBitsPerChannel
+        );
+    }
+
+    return %orig(
+        inUnit,
+        inID,
+        inScope,
+        inElement,
+        inData,
+        inDataSize
+    );
+}
+
+#pragma mark - AudioUnit Initialization
 
 %hookf(OSStatus, AudioUnitInitialize, AudioUnit inUnit)
 {
@@ -291,8 +463,24 @@ static void VCamLogAudioUnit(NSString *event,
         (int)result
     );
 
+    VCamLogStreamFormat(
+        inUnit,
+        kAudioUnitScope_Output,
+        1,
+        @"OutputBus1"
+    );
+
+    VCamLogStreamFormat(
+        inUnit,
+        kAudioUnitScope_Input,
+        0,
+        @"InputBus0"
+    );
+
     return result;
 }
+
+#pragma mark - AudioUnit Start
 
 %hookf(OSStatus, AudioOutputUnitStart, AudioUnit inUnit)
 {
@@ -308,6 +496,8 @@ static void VCamLogAudioUnit(NSString *event,
     return result;
 }
 
+#pragma mark - AudioUnit Render Diagnostics
+
 %hookf(OSStatus,
        AudioUnitRender,
        AudioUnit inUnit,
@@ -317,14 +507,7 @@ static void VCamLogAudioUnit(NSString *event,
        UInt32 inNumberFrames,
        AudioBufferList *ioData)
 {
-    VCamLogAudioUnit(
-        @"Render",
-        inUnit,
-        inOutputBusNumber,
-        YES
-    );
-
-    return %orig(
+    OSStatus result = %orig(
         inUnit,
         ioActionFlags,
         inTimeStamp,
@@ -332,6 +515,45 @@ static void VCamLogAudioUnit(NSString *event,
         inNumberFrames,
         ioData
     );
+
+    if (inOutputBusNumber == 1) {
+        VCamLogAudioUnit(
+            @"Render",
+            inUnit,
+            inOutputBusNumber,
+            YES
+        );
+
+        uint64_t count =
+            VCamNextRenderCount(inUnit, inOutputBusNumber);
+
+        if (count <= 3 || count % 500 == 0) {
+            VCamAudioDiag(
+                @"AudioUnitRender bus=%u frames=%u status=%d actionFlags=0x%08X buffers=%u",
+                (unsigned int)inOutputBusNumber,
+                (unsigned int)inNumberFrames,
+                (int)result,
+                ioActionFlags ? (unsigned int)*ioActionFlags : 0,
+                ioData ? (unsigned int)ioData->mNumberBuffers : 0
+            );
+
+            if (ioData) {
+                for (UInt32 i = 0; i < ioData->mNumberBuffers; i++) {
+                    AudioBuffer buffer = ioData->mBuffers[i];
+
+                    VCamAudioDiag(
+                        @"AudioUnitRender buffer[%u] channels=%u bytes=%u data=%@",
+                        (unsigned int)i,
+                        (unsigned int)buffer.mNumberChannels,
+                        (unsigned int)buffer.mDataByteSize,
+                        buffer.mData ? @"YES" : @"NO"
+                    );
+                }
+            }
+        }
+    }
+
+    return result;
 }
 
 #pragma mark - Constructor
@@ -339,7 +561,7 @@ static void VCamLogAudioUnit(NSString *event,
 %ctor
 {
     VCamAudioDiag(
-        @"========== VCam Audio Diagnostic Started =========="
+        @"========== VCam Audio Diagnostic V2 Started =========="
     );
 
     VCamAudioDiag(
