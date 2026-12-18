@@ -1,8 +1,8 @@
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
-#import <CoreAudio/CoreAudio.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
 #import <stdarg.h>
@@ -16,8 +16,7 @@ static void VCamAudioDiag(NSString *format, ...)
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
 
-    NSString *line = [NSString stringWithFormat:
-        @"[VCamAudioDiag] %@\n", message];
+    NSString *line = [NSString stringWithFormat:@"[VCamAudioDiag] %@\n", message];
 
     NSLog(@"%@", line);
 
@@ -33,8 +32,7 @@ static void VCamAudioDiag(NSString *format, ...)
                                                   attributes:nil];
         }
 
-        NSFileHandle *file =
-            [NSFileHandle fileHandleForWritingAtPath:path];
+        NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:path];
 
         if (file) {
             [file seekToEndOfFile];
@@ -71,35 +69,22 @@ static void VCamLogAudioUnit(NSString *event,
         [VCamAudioSeenUnits addObject:key];
     }
 
-    AudioComponent component =
-        AudioComponentInstanceGetComponent(unit);
-
+    AudioComponent component = AudioUnitGetComponent(unit);
     AudioComponentDescription desc = {0};
 
     if (component) {
         AudioComponentGetDescription(component, &desc);
     }
 
-    if (hasBus) {
-        VCamAudioDiag(
-            @"AudioUnit %@ unit=%p bus=%u type=0x%08X subtype=0x%08X manufacturer=0x%08X",
-            event,
-            unit,
-            bus,
-            (unsigned int)desc.componentType,
-            (unsigned int)desc.componentSubType,
-            (unsigned int)desc.componentManufacturer
-        );
-    } else {
-        VCamAudioDiag(
-            @"AudioUnit %@ unit=%p type=0x%08X subtype=0x%08X manufacturer=0x%08X",
-            event,
-            unit,
-            (unsigned int)desc.componentType,
-            (unsigned int)desc.componentSubType,
-            (unsigned int)desc.componentManufacturer
-        );
-    }
+    VCamAudioDiag(
+        @"AudioUnit %@ unit=%p bus=%u type=0x%08X subtype=0x%08X manufacturer=0x%08X",
+        event,
+        unit,
+        (unsigned int)bus,
+        (unsigned int)desc.componentType,
+        (unsigned int)desc.componentSubType,
+        (unsigned int)desc.componentManufacturer
+    );
 }
 
 #pragma mark - AVAudioSession Diagnostics
@@ -123,7 +108,6 @@ static void VCamLogAudioUnit(NSString *event,
                   category, (unsigned long)options);
 
     BOOL result = %orig;
-
     VCamAudioDiag(@"setCategoryWithOptions result=%d", result);
     return result;
 }
@@ -132,9 +116,7 @@ static void VCamLogAudioUnit(NSString *event,
           error:(NSError **)outError
 {
     VCamAudioDiag(@"AVAudioSession setMode=%@", mode);
-
     BOOL result = %orig;
-
     VCamAudioDiag(@"setMode result=%d", result);
     return result;
 }
@@ -143,9 +125,7 @@ static void VCamLogAudioUnit(NSString *event,
             error:(NSError **)outError
 {
     VCamAudioDiag(@"AVAudioSession setActive=%d", active);
-
     BOOL result = %orig;
-
     VCamAudioDiag(@"setActive result=%d", result);
     return result;
 }
@@ -158,7 +138,6 @@ static void VCamLogAudioUnit(NSString *event,
                   active, (unsigned long)options);
 
     BOOL result = %orig;
-
     VCamAudioDiag(@"setActiveWithOptions result=%d", result);
     return result;
 }
@@ -170,7 +149,6 @@ static void VCamLogAudioUnit(NSString *event,
                   input.portType);
 
     BOOL result = %orig;
-
     VCamAudioDiag(@"setPreferredInput result=%d", result);
     return result;
 }
@@ -203,10 +181,7 @@ static void VCamLogAudioUnit(NSString *event,
 - (AVAudioInputNode *)inputNode
 {
     AVAudioInputNode *node = %orig;
-
-    VCamAudioDiag(@"AVAudioEngine inputNode=%@",
-                  node);
-
+    VCamAudioDiag(@"AVAudioEngine inputNode=%@", node);
     return node;
 }
 
@@ -259,7 +234,6 @@ static void VCamLogAudioUnit(NSString *event,
     OSStatus result = %orig(inUnit);
 
     VCamLogAudioUnit(@"Initialize", inUnit, 0, NO);
-
     VCamAudioDiag(@"AudioUnitInitialize status=%d", (int)result);
 
     return result;
@@ -270,7 +244,6 @@ static void VCamLogAudioUnit(NSString *event,
     OSStatus result = %orig(inUnit);
 
     VCamLogAudioUnit(@"OutputUnitStart", inUnit, 0, NO);
-
     VCamAudioDiag(@"AudioOutputUnitStart status=%d", (int)result);
 
     return result;
@@ -285,12 +258,7 @@ static void VCamLogAudioUnit(NSString *event,
        UInt32 inNumberFrames,
        AudioBufferList *ioData)
 {
-    VCamLogAudioUnit(
-        @"Render",
-        inUnit,
-        inOutputBusNumber,
-        YES
-    );
+    VCamLogAudioUnit(@"Render", inUnit, inOutputBusNumber, YES);
 
     return %orig(
         inUnit,
